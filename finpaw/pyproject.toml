@@ -1,0 +1,9 @@
+[project]
+name = "finpaw"
+version = "0.1.0"
+description = "A small FinanceBench tool-use agent inspired by minipaw."
+requires-python = ">=3.9"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
