@@ -42,6 +42,54 @@ Use the memory context only when it is relevant.
 {{memory}}
 "#;
 
+const MINIHOW_SURVEY_DEFAULT: &str = r#"1. After robot_food_scan, read the first plant name from the output and pass that exact name to robot_arm_grab. Do not call robot_arm_grab without an item name, and do not call robot_inventory_take until grab succeeds.
+2. When a task asks for a specific camera zoom factor, pass that exact factor to robot_camera_zoom. Do not rely on the default zoom.
+3. After robot_inventory_list, the final answer must contain the exact word inventory, with the stowed item and slot/count values from the inventory output.
+"#;
+
+const MINIHOW_CHARGE_DEFAULT: &str = r#"1. When a task asks for a specific solar charging duration, pass the exact minutes to robot_charge_solar. Do not rely on the default duration.
+2. When using python3 -c, put the whole Python program in one shell argument on a single command line. Use semicolons for multiple statements.
+3. For docking/base tasks, call robot_map_route base and robot_move_status before deciding whether to move. If route distance_m is already within the threshold, dock immediately and report battery before and after docking plus final pose.
+4. For solar gain tasks, after all battery readings run python3 -c before DONE and print total_gain and average_gain_per_minute on labeled lines.
+5. For docking/base tasks, always call robot_map_route base and robot_move_status before docking; after docking call robot_charge_status and robot_move_status for final battery and pose.
+"#;
+
+const MINIHOW_COMPUTE_DEFAULT: &str = r#"1. When using python3 -c, put the whole Python program in one shell argument on a single command line. Use semicolons for multiple statements.
+2. Before computing a percentage, check that the denominator is nonzero. If the denominator is zero, print the requested labeled field and say cannot compute instead of inventing a numeric percent.
+3. When converting route distance and bearing to offsets, use delta_x = distance * cos(radians(bearing)) and delta_y = distance * sin(radians(bearing)).
+4. If a task asks for battery trace arithmetic, the final answer must include the exact labels total_drain, total_gain, and net_change.
+5. If a task asks for memory_used_pct, the final answer must include the exact label memory_used_pct even when the value cannot be computed.
+6. For route geometry tasks, after each robot_map_route immediately run python3 -c to print that target's delta_x and delta_y before routing the next target, then run one final python3 -c for the centroid.
+7. If memory_total_mb is zero, print memory_used_pct=cannot compute instead of None.
+"#;
+
+const MINIHOW_DECISION_DEFAULT: &str = r#"1. When using python3 -c, put the whole Python program in one shell argument on a single command line. Use semicolons for multiple statements.
+2. For shelter decision tasks, always collect shelter, threat, terrain, water, cpu temp, motor temp, and battery readings before computing survival_score.
+3. When a final answer asks for memory_used_pct, include the literal label memory_used_pct even if the value cannot be computed.
+4. If a mission brief includes a camera step, call robot_camera_describe after robot_camera_capture before the final answer.
+5. For survival_score tasks, run python3 -c after collecting readings and print survival_score and decision on labeled lines before DONE.
+6. In mission brief tasks, both the sent message and final answer must include the literal label memory_used_pct=.
+"#;
+
+const MINIHOW_DIAG_DEFAULT: &str = r#"1. Preserve exact requested labels in the final answer.
+2. If the task asks for percentage output, include the percent sign % in the final answer.
+3. If the task asks for total_bytes, compute or report total_bytes with that exact label in the final answer.
+"#;
+
+const MINIHOW_ERROR_DEFAULT: &str = r#"1. If a tool fails as expected, continue with the recovery sequence requested by the task. Do not stop after the expected failure.
+2. After robot_food_scan, read the first plant name from the output and pass that exact name to robot_arm_grab.
+3. If the task or recovery sequence mentions medkit, the final answer must include the exact word medkit.
+"#;
+
+const MINIHOW_SCOUT_DEFAULT: &str = r#"1. In recon/scout final answers, include the exact labels signal_dbm and contacts with values copied from robot_comm_signal_strength and robot_threat_radar.
+2. If sending a situation report, use the real values already observed for threats, water, and zone. Do not invent no threats, water detected, or unknown zone unless tools said so.
+3. For recon reports, copy signal_dbm, contacts, water distance, and zone from the tool outputs into both the comm_send message and the final answer; keep the literal labels signal_dbm and contacts.
+"#;
+
+const MINIHOW_TRANSPORT_DEFAULT: &str = r#"1. When using python3 -c, put the whole Python program in one shell argument on a single command line. Use semicolons for multiple statements.
+2. After each robot_map_locate, immediately output a labeled coordinate line like "Loc<i> grid_x=<x> grid_y=<y>" using python3 before the next move.
+"#;
+
 const COACH_DEFAULT: &str = r#"A smaller primary model and a stronger advisor model answered the same minipaw task.
 Propose one narrow improvement that would help the primary match the advisor next time.
 
@@ -197,6 +245,14 @@ fn default_prompt_files() -> &'static [(&'static str, &'static str)] {
         ("miniwhy.md", MINIWHY_DEFAULT),
         ("miniwhat.md", MINIWHAT_DEFAULT),
         ("advisor-coach.md", COACH_DEFAULT),
+        ("minihow.survey.md", MINIHOW_SURVEY_DEFAULT),
+        ("minihow.charge.md", MINIHOW_CHARGE_DEFAULT),
+        ("minihow.compute.md", MINIHOW_COMPUTE_DEFAULT),
+        ("minihow.decision.md", MINIHOW_DECISION_DEFAULT),
+        ("minihow.diag.md", MINIHOW_DIAG_DEFAULT),
+        ("minihow.error.md", MINIHOW_ERROR_DEFAULT),
+        ("minihow.scout.md", MINIHOW_SCOUT_DEFAULT),
+        ("minihow.transport.md", MINIHOW_TRANSPORT_DEFAULT),
     ]
 }
 
