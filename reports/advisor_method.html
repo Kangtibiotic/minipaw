@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Minipaw Advisor 训练方法说明</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #162033;
+      --muted: #5b6578;
+      --line: #d9dee8;
+      --paper: #f6f7fb;
+      --panel: #ffffff;
+      --blue: #1f5fbf;
+      --green: #1f7a4d;
+      --red: #b83232;
+      --amber: #9a650d;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+      line-height: 1.65;
+    }
+
+    main {
+      width: min(1120px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 32px 0 48px;
+    }
+
+    header {
+      padding: 28px 0 24px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: clamp(28px, 4vw, 44px);
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
+
+    h2 {
+      margin: 32px 0 14px;
+      font-size: 24px;
+      line-height: 1.25;
+      letter-spacing: 0;
+    }
+
+    h3 {
+      margin: 0 0 10px;
+      font-size: 18px;
+      line-height: 1.35;
+      letter-spacing: 0;
+    }
+
+    p {
+      margin: 0 0 12px;
+    }
+
+    .lead {
+      max-width: 850px;
+      color: var(--muted);
+      font-size: 18px;
+    }
+
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 22px;
+    }
+
+    .metric,
+    .section,
+    .example {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    .metric {
+      padding: 16px;
+    }
+
+    .metric strong {
+      display: block;
+      margin-bottom: 6px;
+      font-size: 15px;
+    }
+
+    .metric span {
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .section {
+      padding: 22px;
+      margin-top: 16px;
+    }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+      align-items: stretch;
+      margin-top: 18px;
+    }
+
+    .step {
+      position: relative;
+      min-height: 150px;
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcff;
+    }
+
+    .step:not(:last-child)::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      right: -18px;
+      width: 24px;
+      height: 2px;
+      background: var(--blue);
+      transform: translateY(-50%);
+      z-index: 2;
+    }
+
+    .step:not(:last-child)::before {
+      content: "";
+      position: absolute;
+      top: 50%;
+      right: -20px;
+      width: 8px;
+      height: 8px;
+      border-top: 2px solid var(--blue);
+      border-right: 2px solid var(--blue);
+      transform: translateY(-50%) rotate(45deg);
+      z-index: 3;
+    }
+
+    .tag {
+      display: inline-block;
+      margin-bottom: 10px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eaf1ff;
+      color: var(--blue);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .tag.primary {
+      background: #fff4df;
+      color: var(--amber);
+    }
+
+    .tag.advisor {
+      background: #e7f6ee;
+      color: var(--green);
+    }
+
+    .tag.check {
+      background: #ffecec;
+      color: var(--red);
+    }
+
+    .step p,
+    .example p,
+    li {
+      color: var(--muted);
+    }
+
+    .examples {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 16px;
+    }
+
+    .example {
+      padding: 20px;
+    }
+
+    .plain-list {
+      padding-left: 20px;
+      margin: 10px 0 0;
+    }
+
+    .callout {
+      margin-top: 16px;
+      padding: 16px;
+      border-left: 4px solid var(--blue);
+      background: #eef4ff;
+      border-radius: 6px;
+    }
+
+    .bad,
+    .good {
+      margin: 14px 0;
+      padding: 12px;
+      border-radius: 6px;
+      font-size: 15px;
+    }
+
+    .bad {
+      background: #fff0f0;
+      border: 1px solid #f2c8c8;
+    }
+
+    .good {
+      background: #eef9f2;
+      border: 1px solid #bfe3cd;
+    }
+
+    code {
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: #edf0f5;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+
+    footer {
+      margin-top: 32px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    @media (max-width: 900px) {
+      .summary,
+      .examples {
+        grid-template-columns: 1fr;
+      }
+
+      .flow {
+        grid-template-columns: 1fr;
+      }
+
+      .step {
+        min-height: auto;
+      }
+
+      .step:not(:last-child)::after {
+        top: auto;
+        right: 50%;
+        bottom: -18px;
+        width: 2px;
+        height: 24px;
+        transform: translateX(50%);
+      }
+
+      .step:not(:last-child)::before {
+        top: auto;
+        right: 50%;
+        bottom: -21px;
+        transform: translateX(50%) rotate(135deg);
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Minipaw Advisor 训练方法说明</h1>
+      <p class="lead">
+        我们的目标不是让大模型直接替小模型答题，而是让大模型当老师：先看小模型怎么做错，再把错误压缩成一条以后能复用的规则。这样小模型下次遇到同类任务时，能少犯同类错误。
+      </p>
+      <div class="summary">
+        <div class="metric">
+          <strong>Primary</strong>
+          <span>小模型，真正要提升的 agent。</span>
+        </div>
+        <div class="metric">
+          <strong>Advisor</strong>
+          <span>大模型，负责对照、批改、提炼规则。</span>
+        </div>
+        <div class="metric">
+          <strong>Benchmark</strong>
+          <span>只用来验证规则有没有真实提升，不能把答案写死进 prompt。</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="section">
+      <h2>一句话方法</h2>
+      <p>
+        每道训练题做三步：小模型先做一遍，大模型再做一遍，然后大模型看两边的过程，指出小模型到底错在哪里，并给一条以后能避免这类错误的规则。
+      </p>
+      <div class="callout">
+        关键点：advisor 输出的不是这道题的答案，而是“以后遇到同类题应该怎么做”。这才是训练，不是抄答案。
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>流程图</h2>
+      <div class="flow" aria-label="Advisor 训练流程">
+        <div class="step">
+          <span class="tag primary">第 1 步</span>
+          <h3>小模型独立做题</h3>
+          <p>记录它调用了哪些工具、每个工具返回了什么、最后怎么回答。</p>
+        </div>
+        <div class="step">
+          <span class="tag advisor">第 2 步</span>
+          <h3>大模型独立做题</h3>
+          <p>给 advisor 同一道题，让它也完整走一遍，得到一个更强的参考过程。</p>
+        </div>
+        <div class="step">
+          <span class="tag check">第 3 步</span>
+          <h3>大模型批改</h3>
+          <p>把两边过程一起给 advisor，让它说清楚小模型具体哪里错了。</p>
+        </div>
+        <div class="step">
+          <span class="tag">第 4 步</span>
+          <h3>提炼规则</h3>
+          <p>只保留一条通用规则，例如“移动指定距离时必须传入距离参数”。</p>
+        </div>
+        <div class="step">
+          <span class="tag">第 5 步</span>
+          <h3>验证是否提升</h3>
+          <p>把规则应用到训练 prompt，再跑验证集和测试集，看分数是否真的提高。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>两个直观例子</h2>
+      <div class="examples">
+        <article class="example">
+          <h3>例子一：机器人走路，走错了距离</h3>
+          <p>
+            题目说：先看地形难度。如果地形难度小于 8，就往前走 3 米；否则只走 1 米。
+          </p>
+          <div class="bad">
+            小模型看到了地形难度是 6，也知道应该走远一点，但调用移动工具时没把“3 米”传进去。工具就按默认值只走了 1 米。
+          </div>
+          <p>
+            人话解释：它不是完全不会做题，它是“想对了，手没执行对”。就像你让人倒 3 杯水，他点头了，但最后只倒了默认的 1 杯。
+          </p>
+          <div class="good">
+            advisor 提炼出的规则：只要题目要求具体数值，比如 3 米、4 倍、7 分钟，调用工具时就必须把这个数值明确写进去，不能靠默认值。
+          </div>
+        </article>
+
+        <article class="example">
+          <h3>例子二：侦察报告，自己编了内容</h3>
+          <p>
+            题目让机器人侦察环境：查信号、查威胁、拍照、查水源、查区域，然后发一条情况报告。
+          </p>
+          <div class="bad">
+            小模型其实已经查到了真实结果：有 2 个威胁，没有水源，当前位置在 BETA 区。但它发出去的报告却写成“没有威胁、有水、区域未知”。
+          </div>
+          <p>
+            人话解释：它不是没查数据，而是查完以后没有把数据用上，最后靠模板瞎写了一句报告。
+          </p>
+          <div class="good">
+            advisor 提炼出的规则：写报告时，不能说工具输出里没有的东西。查到几个威胁、有没有水、在哪个区域，就照着真实结果写。
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>我们已经实现了什么</h2>
+      <ul class="plain-list">
+        <li>新增了 <code>train critique</code> 命令，支持批量跑训练样本。</li>
+        <li>每个样本会记录 primary 过程、advisor 过程、advisor 批改意见。</li>
+        <li>支持只生成中文报告，也支持用 <code>--apply</code> 把规则写进对应子类 prompt。</li>
+        <li>加入了安全限制：不能为了刷分提出空跑工具、0 分钟充电、编造默认数值这类建议。</li>
+        <li>验证时会把 advisor 从配置里拿掉，只测 primary，避免分数被大模型直接帮答污染。</li>
+      </ul>
+    </section>
+
+    <section class="section">
+      <h2>怎么判断有没有成功</h2>
+      <p>
+        看一两道题的批改只能说明链路能跑通，不能说明整体能力提升。真正要看的是训练前后的验证集和测试集分数：
+      </p>
+      <ul class="plain-list">
+        <li>如果训练集分数提高，但验证集不提高，说明规则可能过拟合了。</li>
+        <li>如果验证集提高，但测试集不提高，说明规则还不够稳。</li>
+        <li>如果验证集和测试集都提高，才说明 advisor 规则真的补偿了小模型的一部分能力。</li>
+      </ul>
+    </section>
+
+    <footer>
+      文件用途：向同学解释 advisor 训练循环。下一步：跑完整验证集和测试集，记录训练前后分数变化。
+    </footer>
+  </main>
+</body>
+</html>
