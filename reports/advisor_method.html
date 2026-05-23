@@ -206,6 +206,70 @@
       border-radius: 6px;
     }
 
+    .result-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin: 16px 0;
+    }
+
+    .result-card {
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcff;
+    }
+
+    .result-card strong {
+      display: block;
+      margin-bottom: 8px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .result-card .score {
+      display: block;
+      font-size: 30px;
+      font-weight: 800;
+      line-height: 1.1;
+      color: var(--ink);
+    }
+
+    .result-card .delta {
+      display: block;
+      margin-top: 8px;
+      color: var(--green);
+      font-weight: 700;
+    }
+
+    .result-table {
+      width: 100%;
+      margin-top: 14px;
+      border-collapse: collapse;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      font-size: 15px;
+    }
+
+    .result-table th,
+    .result-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .result-table th {
+      background: #edf2fa;
+      font-weight: 700;
+    }
+
+    .result-table tr:last-child td {
+      border-bottom: 0;
+    }
+
     .bad,
     .good {
       margin: 14px 0;
@@ -240,6 +304,7 @@
 
     @media (max-width: 900px) {
       .summary,
+      .result-grid,
       .examples {
         grid-template-columns: 1fr;
       }
@@ -300,6 +365,79 @@
       </p>
       <div class="callout">
         关键点：advisor 输出的不是这道题的答案，而是“以后遇到同类题应该怎么做”。这才是训练，不是抄答案。
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>验证集和测试集结果</h2>
+      <p>
+        我们把 105 道题划成训练集、验证集和测试集。训练规则只看训练集；验证集用来筛规则；测试集最后才跑，用来检查这套规则有没有泛化。
+      </p>
+      <div class="result-grid">
+        <div class="result-card">
+          <strong>初始 primary</strong>
+          <span class="score">60.0</span>
+          <span>validation，20 道题</span>
+        </div>
+        <div class="result-card">
+          <strong>手工整理 v3</strong>
+          <span class="score">65.0</span>
+          <span class="delta">比初始 +5.0</span>
+        </div>
+        <div class="result-card">
+          <strong>筛选后 v4</strong>
+          <span class="score">70.0</span>
+          <span class="delta">比初始 +10.0</span>
+        </div>
+        <div class="result-card">
+          <strong>held-out test</strong>
+          <span class="score">68.0</span>
+          <span>25 道没参与筛选的题</span>
+        </div>
+      </div>
+      <table class="result-table">
+        <thead>
+          <tr>
+            <th>版本</th>
+            <th>集合</th>
+            <th>Pass / Partial / Fail</th>
+            <th>分数</th>
+            <th>人话结论</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>初始 primary</td>
+            <td>validation 20 题</td>
+            <td>11 / 2 / 7</td>
+            <td>60.0</td>
+            <td>小模型能做一部分工具题，但容易漏标签、漏步骤、混坐标。</td>
+          </tr>
+          <tr>
+            <td>advisor 全量写入 batch1</td>
+            <td>validation 20 题</td>
+            <td>10 / 3 / 7</td>
+            <td>57.5</td>
+            <td>不能把 advisor 的批改全收。规则太多太局部，会干扰小模型。</td>
+          </tr>
+          <tr>
+            <td>筛选短规则 v4</td>
+            <td>validation 20 题</td>
+            <td>14 / 0 / 6</td>
+            <td>70.0</td>
+            <td>只保留短、通用、直接对应扣分点的规则后，验证集提高 10 分。</td>
+          </tr>
+          <tr>
+            <td>筛选短规则 v4</td>
+            <td>test 25 题</td>
+            <td>14 / 6 / 5</td>
+            <td>68.0</td>
+            <td>测试集也保持提升，说明不是只背验证集，但还没达到 advisor 分支水平。</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        最重要的发现：advisor 的价值不是直接替小模型答题，而是帮我们发现“哪类错误值得变成规则”。全量规则会掉分，筛选后的规则才涨分。
       </div>
     </section>
 
@@ -392,10 +530,13 @@
         <li>如果验证集提高，但测试集不提高，说明规则还不够稳。</li>
         <li>如果验证集和测试集都提高，才说明 advisor 规则真的补偿了小模型的一部分能力。</li>
       </ul>
+      <p>
+        当前结果是：validation 从 60.0 到 70.0，held-out test 为 68.0。剩下主要短板是回基站、威胁响应、条件充电、路线目标名保留。
+      </p>
     </section>
 
     <footer>
-      文件用途：向同学解释 advisor 训练循环。下一步：跑完整验证集和测试集，记录训练前后分数变化。
+      文件用途：向同学解释 advisor 训练循环。当前结果：validation 70.0，held-out test 68.0。
     </footer>
   </main>
 </body>
