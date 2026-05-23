@@ -270,6 +270,21 @@
       border-bottom: 0;
     }
 
+    .category-tables {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 18px;
+    }
+
+    .category-block {
+      min-width: 0;
+    }
+
+    .category-block h3 {
+      margin-top: 0;
+    }
+
     .bad,
     .good {
       margin: 14px 0;
@@ -305,6 +320,7 @@
     @media (max-width: 900px) {
       .summary,
       .result-grid,
+      .category-tables,
       .examples {
         grid-template-columns: 1fr;
       }
@@ -439,6 +455,59 @@
       <div class="callout">
         最重要的发现：advisor 的价值不是直接替小模型答题，而是帮我们发现“哪类错误值得变成规则”。全量规则会掉分，筛选后的规则才涨分。
       </div>
+      <div class="category-tables">
+        <div class="category-block">
+          <h3>Validation v4 分类结果</h3>
+          <table class="result-table">
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>N</th>
+                <th>Pass</th>
+                <th>Partial</th>
+                <th>Fail</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>charge</td><td>2</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><td>compute</td><td>3</td><td>1</td><td>0</td><td>2</td></tr>
+              <tr><td>decision</td><td>3</td><td>1</td><td>0</td><td>2</td></tr>
+              <tr><td>diag</td><td>3</td><td>3</td><td>0</td><td>0</td></tr>
+              <tr><td>error</td><td>1</td><td>1</td><td>0</td><td>0</td></tr>
+              <tr><td>scout</td><td>2</td><td>2</td><td>0</td><td>0</td></tr>
+              <tr><td>survey</td><td>3</td><td>3</td><td>0</td><td>0</td></tr>
+              <tr><td>transport</td><td>3</td><td>3</td><td>0</td><td>0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="category-block">
+          <h3>Held-out test 分类结果</h3>
+          <table class="result-table">
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>N</th>
+                <th>Pass</th>
+                <th>Partial</th>
+                <th>Fail</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>charge</td><td>2</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><td>compute</td><td>3</td><td>2</td><td>0</td><td>1</td></tr>
+              <tr><td>decision</td><td>4</td><td>1</td><td>2</td><td>1</td></tr>
+              <tr><td>diag</td><td>4</td><td>4</td><td>0</td><td>0</td></tr>
+              <tr><td>error</td><td>1</td><td>0</td><td>1</td><td>0</td></tr>
+              <tr><td>scout</td><td>3</td><td>2</td><td>0</td><td>1</td></tr>
+              <tr><td>survey</td><td>4</td><td>4</td><td>0</td><td>0</td></tr>
+              <tr><td>transport</td><td>4</td><td>1</td><td>2</td><td>1</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <p>
+        分类上看，<code>survey</code>、<code>diag</code>、<code>scout</code> 提升最稳定；主要短板集中在 <code>charge</code>、<code>transport</code> 的回基站/移动流程，以及 <code>decision</code> 的条件分支。
+      </p>
     </section>
 
     <section class="section">
