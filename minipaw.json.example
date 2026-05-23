@@ -1,0 +1,27 @@
+{
+  "agents": {
+    "primary": {
+      "provider": "llamacpp",
+      "url": "http://127.0.0.1:8080/v1",
+      "model": "local-model"
+    },
+    "advisor": {
+      "provider": "openai",
+      "url": "https://api.openai.com/v1",
+      "model": "advisor-model",
+      "api_key": "replace-me"
+    }
+  },
+  "advisor_mode": {
+    "mode": "trial",
+    "routing": {
+      "miniwhy": "advisor",
+      "minihow": "primary",
+      "miniwhat": "primary"
+    }
+  },
+  "telegram": {
+    "bot_token": "123456:replace-me",
+    "allowed_chats": [123456789]
+  }
+}

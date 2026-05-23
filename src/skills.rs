@@ -46,9 +46,15 @@ impl SkillRegistry {
         if self.skills.is_empty() {
             return String::new();
         }
-        let mut out = String::from("Available skills:\n");
+        let mut out = String::from("Available skills (call through EXEC when useful):\n");
         for skill in &self.skills {
-            out.push_str(&format!("- {}: {}\n", skill.name, skill.description));
+            match &skill.exec {
+                Some(exec) => out.push_str(&format!(
+                    "- {}: {}\n  EXEC: {}\n",
+                    skill.name, skill.description, exec
+                )),
+                None => out.push_str(&format!("- {}: {}\n", skill.name, skill.description)),
+            }
         }
         out
     }
@@ -84,11 +90,9 @@ impl SkillRegistry {
     /// commands in the tool policy so operator-curated skills run without
     /// requiring MINIPAW_ALLOW_EXEC in the environment.
     pub fn exec_programs(&self) -> impl Iterator<Item = &str> {
-        self.skills.iter().filter_map(|s| {
-            s.exec
-                .as_deref()
-                .and_then(|e| e.split_whitespace().next())
-        })
+        self.skills
+            .iter()
+            .filter_map(|s| s.exec.as_deref().and_then(|e| e.split_whitespace().next()))
     }
 }
 
@@ -104,11 +108,46 @@ fn skill_terms(text: &str) -> std::collections::BTreeSet<String> {
 fn is_generic_word(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
-        "the" | "and" | "for" | "get" | "use" | "run" | "show" | "give" | "tell"
-            | "what" | "how" | "who" | "why" | "when" | "where" | "its" | "that"
-            | "this" | "with" | "from" | "into" | "about" | "are" | "was" | "were"
-            | "have" | "has" | "had" | "been" | "can" | "will" | "would" | "should"
-            | "may" | "might" | "make" | "does" | "just" | "now" | "not"
+        "the"
+            | "and"
+            | "for"
+            | "get"
+            | "use"
+            | "run"
+            | "show"
+            | "give"
+            | "tell"
+            | "what"
+            | "how"
+            | "who"
+            | "why"
+            | "when"
+            | "where"
+            | "its"
+            | "that"
+            | "this"
+            | "with"
+            | "from"
+            | "into"
+            | "about"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "been"
+            | "can"
+            | "will"
+            | "would"
+            | "should"
+            | "may"
+            | "might"
+            | "make"
+            | "does"
+            | "just"
+            | "now"
+            | "not"
     )
 }
 
@@ -126,7 +165,11 @@ fn parse_skill_file(content: &str) -> Option<Skill> {
         return None;
     }
     let exec = fields.get("exec").map(|v| v.trim().to_owned());
-    Some(Skill { name, description, exec })
+    Some(Skill {
+        name,
+        description,
+        exec,
+    })
 }
 
 fn parse_frontmatter(text: &str) -> BTreeMap<&str, &str> {

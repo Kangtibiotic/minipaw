@@ -406,14 +406,67 @@ fn is_path_like(token: &str) -> bool {
 fn is_stop_word(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
-        "the" | "a" | "an" | "all" | "file" | "files" | "dir" | "directory"
-            | "folder" | "folders" | "in" | "of" | "for" | "at" | "to" | "from"
-            | "about" | "with" | "on" | "by" | "as" | "into" | "through"
-            | "please" | "me" | "my" | "here" | "there" | "this" | "that"
-            | "it" | "them" | "they" | "him" | "her" | "us" | "you" | "we"
-            | "and" | "or" | "is" | "are" | "was" | "were" | "be" | "been"
-            | "have" | "has" | "had" | "do" | "does" | "did" | "will" | "would"
-            | "can" | "could" | "should" | "may" | "might" | "must" | "shall"
+        "the"
+            | "a"
+            | "an"
+            | "all"
+            | "file"
+            | "files"
+            | "dir"
+            | "directory"
+            | "folder"
+            | "folders"
+            | "in"
+            | "of"
+            | "for"
+            | "at"
+            | "to"
+            | "from"
+            | "about"
+            | "with"
+            | "on"
+            | "by"
+            | "as"
+            | "into"
+            | "through"
+            | "please"
+            | "me"
+            | "my"
+            | "here"
+            | "there"
+            | "this"
+            | "that"
+            | "it"
+            | "them"
+            | "they"
+            | "him"
+            | "her"
+            | "us"
+            | "you"
+            | "we"
+            | "and"
+            | "or"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "shall"
     )
 }
 
@@ -465,9 +518,15 @@ pub fn help_text() -> String {
         "memory set <key> <value>    write memory",
         "gateway run                 run foreground gateway",
         "gateway simulate            wait for simulated channel/agent messages",
+        "train critique --manifest   run primary/advisor/critique training pass",
         "onboarding                  configure model and channel",
         "uninstall                   remove minipaw install",
         "config check                validate config",
+        "config show                 show model, advisor, and channel config",
+        "config advisor set ...      configure advisor LLM",
+        "config advisor mode <mode>  training, trial, or work",
+        "config advisor route <c> <a> route class to primary or advisor",
+        "config advisor proposals    list/apply/reject advisor proposals",
         "config telegram set ...     configure Telegram bot",
         "config telegram pair <id>   allow one Telegram chat",
         "config telegram unpair <id> remove one Telegram chat",

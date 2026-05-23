@@ -11,11 +11,17 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".to_owned(), content: content.into() }
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+        }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".to_owned(), content: content.into() }
+        Self {
+            role: "assistant".to_owned(),
+            content: content.into(),
+        }
     }
 }
 
@@ -55,9 +61,8 @@ pub struct LlamaCppClient {
 
 impl LlamaCppClient {
     pub fn from_config(config: &LlmConfig) -> Result<Self, String> {
-        match config.provider.as_str() {
-            "llamacpp" | "deepseek" | "openai" => {}
-            other => return Err(format!("unsupported provider: {other}")),
+        if !is_openai_compatible_provider(&config.provider) {
+            return Err(format!("unsupported provider: {}", config.provider));
         }
         let mut endpoint = HttpEndpoint::parse(&config.url)?;
         if endpoint.base_path.is_empty() {
@@ -72,10 +77,7 @@ impl LlamaCppClient {
             } else {
                 Duration::from_secs(300)
             },
-            api_key: config
-                .api_key
-                .clone()
-                .filter(|key| !key.trim().is_empty()),
+            api_key: config.api_key.clone().filter(|key| !key.trim().is_empty()),
         })
     }
 
@@ -149,10 +151,7 @@ impl LlamaCppClient {
 
     fn post(&self, path: &str, body: &str) -> Result<String, String> {
         let full_path = join_path(&self.endpoint.base_path, path);
-        let auth_header = self
-            .api_key
-            .as_ref()
-            .map(|key| format!("Bearer {key}"));
+        let auth_header = self.api_key.as_ref().map(|key| format!("Bearer {key}"));
         let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
         if let Some(value) = auth_header.as_deref() {
             headers.push(("Authorization", value));
@@ -177,6 +176,13 @@ impl LlmClient for LlamaCppClient {
             format!("llm request failed: {err}")
         })
     }
+}
+
+fn is_openai_compatible_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "llamacpp" | "deepseek" | "openai" | "qwen" | "glm" | "zhipu"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +313,10 @@ fn extract_chat_content(text: &str) -> Option<String> {
 
 fn char_boundary_truncate(s: &str, max_bytes: usize) -> &str {
     let end = s.len().min(max_bytes);
-    let end = (0..=end).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let end = (0..=end)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
     &s[..end]
 }
 
@@ -356,7 +365,10 @@ mod tests {
 
     #[test]
     fn strips_think_blocks() {
-        assert_eq!(strip_think_blocks("<think>hidden</think>\nvisible"), "visible");
+        assert_eq!(
+            strip_think_blocks("<think>hidden</think>\nvisible"),
+            "visible"
+        );
     }
 
     #[test]
@@ -371,6 +383,21 @@ mod tests {
             dechunk("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
             "hello world"
         );
+    }
+
+    #[test]
+    fn accepts_qwen_and_glm_provider_aliases() {
+        for provider in ["qwen", "glm", "zhipu"] {
+            let cfg = LlmConfig {
+                provider: provider.into(),
+                url: "https://api.example.test/v1".into(),
+                model: "small-model".into(),
+                thinking: false,
+                api_key: Some("sk-test".into()),
+            };
+            let client = LlamaCppClient::from_config(&cfg).expect("provider alias");
+            assert_eq!(client.model(), "small-model");
+        }
     }
 
     #[test]
@@ -394,9 +421,15 @@ mod tests {
             api_key: Some(api_key),
         };
         let mut client = LlamaCppClient::from_config(&cfg).expect("from_config");
-        let reply = client.chat("Reply with the single word PONG.", &[ChatMessage::user("ping")]);
+        let reply = client.chat(
+            "Reply with the single word PONG.",
+            &[ChatMessage::user("ping")],
+        );
         eprintln!("deepseek reply: {reply}");
         assert!(!reply.trim().is_empty(), "empty reply");
-        assert!(!reply.starts_with("llm request failed"), "request failed: {reply}");
+        assert!(
+            !reply.starts_with("llm request failed"),
+            "request failed: {reply}"
+        );
     }
 }

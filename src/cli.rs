@@ -1,25 +1,29 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::advisor::{apply_proposal, find_proposal, list_proposals, reject_proposal, Proposal};
 use crate::channels::exec_agent::ExecAgent;
 use crate::channels::telegram::{
     get_updates, send_message, TelegramAdmission, TelegramChannel, TelegramConfig, TelegramMessage,
 };
 use crate::channels::telegram_agent::TelegramAgent;
 use crate::config::{
-    default_workspace, pair_telegram_chat, read_file_config, unpair_telegram_chat,
+    clear_advisor_config, default_workspace, pair_telegram_chat, read_file_config,
+    unpair_telegram_chat, write_advisor_config, write_advisor_mode, write_advisor_route,
     write_primary_config, write_telegram_config, AgentConfig,
 };
 use crate::llm::{LlamaCppClient, LlmClient, OfflineLlm};
 use crate::memory::{InMemoryStore, MemoryStore};
 use crate::minicore::{IncomingMessage, MiniCore, SessionReport};
 use crate::planner::help_text;
+use crate::prompts::PromptStore;
 use crate::skills::SkillRegistry;
 use crate::tools::{ToolPolicy, ToolRunner};
+use crate::types::{AdvisorMode, AgentChoice, MessageClass};
 
 pub fn run_from_env() -> io::Result<i32> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -85,8 +89,24 @@ impl App {
         let tools = ToolRunner::new(policy.clone());
         let memory = open_memory(&config);
         let llm = open_llm(&config);
+        let prompts = PromptStore::install(&config.workspace).unwrap_or_else(|err| {
+            eprintln!("prompt store unavailable: {err}; using embedded prompts");
+            PromptStore::new(config.workspace.clone())
+        });
 
-        let mut core = MiniCore::new(memory, llm, tools, skills);
+        let mut core = MiniCore::new(memory, llm, tools, skills, prompts);
+        if let Some(advisor) = &config.advisor {
+            match LlamaCppClient::from_config(&advisor.agent) {
+                Ok(client) => {
+                    println!(
+                        "advisor ready: provider={} model={} mode={}",
+                        advisor.agent.provider, advisor.agent.model, advisor.mode
+                    );
+                    core.set_advisor(Box::new(client), advisor.mode, advisor.routing.clone());
+                }
+                Err(err) => eprintln!("advisor disabled: {err}"),
+            }
+        }
 
         // Register built-in agents.
         core.register(Box::new(ExecAgent::new(policy)));
@@ -111,6 +131,7 @@ impl App {
             Some("task") => self.task(&args[1..]),
             Some("memory") => self.memory(&args[1..]),
             Some("config") => self.config(&args[1..]),
+            Some("train") => self.train(&args[1..]),
             Some("gateway") => self.gateway(&args[1..]),
             Some("onboarding") | Some("onboard") => self.onboarding(),
             Some("uninstall") => uninstall_from_env(&self.workspace, &args[1..]),
@@ -138,7 +159,10 @@ impl App {
     fn repl(&mut self) -> io::Result<i32> {
         let stdin = io::stdin();
         let mut stdout = io::stdout();
-        writeln!(stdout, "minicore ready. Type /help for commands, /quit to exit.")?;
+        writeln!(
+            stdout,
+            "minicore ready. Type /help for commands, /quit to exit."
+        )?;
         write!(stdout, "> ")?;
         stdout.flush()?;
 
@@ -165,6 +189,7 @@ impl App {
                     text: input.to_owned(),
                     context_id: None,
                     source: "cli".to_owned(),
+                    subclass: None,
                 };
                 let report = self.core.process(msg);
                 writeln!(
@@ -182,7 +207,10 @@ impl App {
     fn task(&mut self, args: &[String]) -> io::Result<i32> {
         match args.first().map(String::as_str) {
             Some("new") => {
-                let input = args[1..].join(" ");
+                let Some((input, subclass)) = parse_task_new_args(&args[1..]) else {
+                    eprintln!("usage: minipaw task new [--subclass name] <text>");
+                    return Ok(2);
+                };
                 if input.trim().is_empty() {
                     eprintln!("task new requires text");
                     return Ok(2);
@@ -191,6 +219,7 @@ impl App {
                     text: input,
                     context_id: None,
                     source: "cli".to_owned(),
+                    subclass,
                 };
                 let report = self.core.process(msg);
                 println!(
@@ -255,17 +284,385 @@ impl App {
         }
     }
 
+    fn train(&mut self, args: &[String]) -> io::Result<i32> {
+        match args.first().map(String::as_str) {
+            Some("critique") => self.train_critique(&args[1..]),
+            _ => {
+                eprintln!(
+                    "usage: minipaw train critique --manifest <file> [--ids id1,id2] [--subclass s1,s2] [--limit N] [--apply] [--out report.md]"
+                );
+                Ok(2)
+            }
+        }
+    }
+
+    fn train_critique(&mut self, args: &[String]) -> io::Result<i32> {
+        let mut manifest = None;
+        let mut ids: Option<HashSet<String>> = None;
+        let mut subclasses: Option<HashSet<String>> = None;
+        let mut limit = None;
+        let mut apply = false;
+        let mut out = None;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--manifest" => {
+                    let Some(value) = args.get(i + 1) else {
+                        eprintln!("--manifest requires a file");
+                        return Ok(2);
+                    };
+                    manifest = Some(value.clone());
+                    i += 2;
+                }
+                "--ids" => {
+                    let Some(value) = args.get(i + 1) else {
+                        eprintln!("--ids requires comma-separated ids");
+                        return Ok(2);
+                    };
+                    ids = Some(parse_csv_set(value));
+                    i += 2;
+                }
+                "--subclass" => {
+                    let Some(value) = args.get(i + 1) else {
+                        eprintln!("--subclass requires comma-separated subclasses");
+                        return Ok(2);
+                    };
+                    subclasses = Some(parse_csv_set(value));
+                    i += 2;
+                }
+                "--limit" => {
+                    let Some(value) = args.get(i + 1) else {
+                        eprintln!("--limit requires a number");
+                        return Ok(2);
+                    };
+                    limit = value.parse::<usize>().ok();
+                    if limit.is_none() {
+                        eprintln!("invalid --limit: {value}");
+                        return Ok(2);
+                    }
+                    i += 2;
+                }
+                "--apply" => {
+                    apply = true;
+                    i += 1;
+                }
+                "--out" => {
+                    let Some(value) = args.get(i + 1) else {
+                        eprintln!("--out requires a file");
+                        return Ok(2);
+                    };
+                    out = Some(value.clone());
+                    i += 2;
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "usage: minipaw train critique --manifest <file>\n\
+                         \x20      [--ids id1,id2] [--subclass s1,s2] [--limit N]\n\
+                         \x20      [--apply] [--out report.md]\n\n\
+                         Runs primary once, advisor once, then asks advisor to critique the primary trace."
+                    );
+                    return Ok(0);
+                }
+                unknown => {
+                    eprintln!("unknown train critique option: {unknown}");
+                    return Ok(2);
+                }
+            }
+        }
+
+        let Some(manifest) = manifest else {
+            eprintln!("train critique requires --manifest <file>");
+            return Ok(2);
+        };
+        if !self.core.has_advisor() {
+            eprintln!("train critique requires an advisor model in minipaw.json");
+            return Ok(2);
+        }
+
+        let mut cases = crate::training::load_cases(std::path::Path::new(&manifest))?;
+        cases = crate::training::filter_cases(cases, ids.as_ref(), subclasses.as_ref(), limit);
+        if cases.is_empty() {
+            eprintln!("no cases selected");
+            return Ok(2);
+        }
+
+        println!(
+            "train critique: cases={} apply={}",
+            cases.len(),
+            if apply { "true" } else { "false" }
+        );
+        let records = crate::training::run_critique_training(
+            &mut self.core,
+            &cases,
+            &crate::training::CritiqueConfig { apply },
+        );
+        let report = crate::training::render_critique_report(&records);
+        if let Some(path) = out {
+            std::fs::write(&path, &report)?;
+            println!("wrote {path}");
+        } else {
+            println!("{report}");
+        }
+        Ok(0)
+    }
+
     fn config(&self, args: &[String]) -> io::Result<i32> {
         match args.first().map(String::as_str) {
             Some("check") => {
                 println!("config ok");
                 Ok(0)
             }
+            Some("show") => self.config_show(),
+            Some("advisor") => self.config_advisor(&args[1..]),
             Some("telegram") => self.config_telegram(&args[1..]),
             _ => {
                 eprintln!(
-                    "usage: minipaw config check | config telegram set --token <token> --chats <ids> | config telegram pair <chat-id> | config telegram unpair <chat-id> | config telegram show"
+                    "usage: minipaw config check | config show | config advisor ... | config telegram ..."
                 );
+                Ok(2)
+            }
+        }
+    }
+
+    fn config_show(&self) -> io::Result<i32> {
+        let config = read_file_config(&self.workspace);
+        if let Some(primary) = &config.primary_agent {
+            println!("primary.provider={}", primary.provider);
+            println!("primary.url={}", primary.url);
+            println!("primary.model={}", primary.model);
+            if primary.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+                println!("primary.api_key=<set>");
+            }
+        } else {
+            println!("primary: not configured");
+        }
+        print_advisor_config(&config);
+        if let Some(telegram) = &config.telegram {
+            println!("telegram.token={}", mask_token(&telegram.token));
+            println!("telegram.chats={}", join_chat_ids(&telegram.allowed_chats));
+        }
+        Ok(0)
+    }
+
+    fn config_advisor(&self, args: &[String]) -> io::Result<i32> {
+        match args.first().map(String::as_str) {
+            Some("set") => self.config_advisor_set(&args[1..]),
+            Some("mode") => self.config_advisor_mode(&args[1..]),
+            Some("route") => self.config_advisor_route(&args[1..]),
+            Some("show") => {
+                let config = read_file_config(&self.workspace);
+                print_advisor_config(&config);
+                Ok(0)
+            }
+            Some("clear") => {
+                clear_advisor_config(&self.workspace)?;
+                println!("advisor cleared");
+                Ok(0)
+            }
+            Some("proposals") => self.config_advisor_proposals(&args[1..]),
+            _ => {
+                eprintln!(
+                    "usage: minipaw config advisor set --provider p --url u --model m [--api-key k]\n\
+                     \x20      minipaw config advisor mode <training|trial|work>\n\
+                     \x20      minipaw config advisor route <minihow|miniwhy|miniwhat> <primary|advisor>\n\
+                     \x20      minipaw config advisor proposals list|show|apply|reject [id]\n\
+                     \x20      minipaw config advisor show|clear"
+                );
+                Ok(2)
+            }
+        }
+    }
+
+    fn config_advisor_set(&self, args: &[String]) -> io::Result<i32> {
+        let current = read_file_config(&self.workspace)
+            .advisor
+            .map(|advisor| advisor.agent);
+        let mut provider = current
+            .as_ref()
+            .map(|config| config.provider.clone())
+            .unwrap_or_else(|| "openai".to_owned());
+        let mut url = current
+            .as_ref()
+            .map(|config| config.url.clone())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+        let mut model = current
+            .as_ref()
+            .map(|config| config.model.clone())
+            .unwrap_or_else(|| "advisor-model".to_owned());
+        let mut api_key = current.and_then(|config| config.api_key);
+        let mut index = 0;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--provider" => {
+                    let Some(value) = args.get(index + 1) else {
+                        eprintln!("--provider requires a value");
+                        return Ok(2);
+                    };
+                    provider = value.clone();
+                    index += 2;
+                }
+                "--url" => {
+                    let Some(value) = args.get(index + 1) else {
+                        eprintln!("--url requires a value");
+                        return Ok(2);
+                    };
+                    url = value.clone();
+                    index += 2;
+                }
+                "--model" => {
+                    let Some(value) = args.get(index + 1) else {
+                        eprintln!("--model requires a value");
+                        return Ok(2);
+                    };
+                    model = value.clone();
+                    index += 2;
+                }
+                "--api-key" => {
+                    let Some(value) = args.get(index + 1) else {
+                        eprintln!("--api-key requires a value");
+                        return Ok(2);
+                    };
+                    api_key = if value.trim().is_empty() {
+                        None
+                    } else {
+                        Some(value.clone())
+                    };
+                    index += 2;
+                }
+                unknown => {
+                    eprintln!("unknown advisor set option: {unknown}");
+                    return Ok(2);
+                }
+            }
+        }
+        write_advisor_config(&self.workspace, &provider, &url, &model, api_key.as_deref())?;
+        println!("advisor.provider={provider}");
+        println!("advisor.url={url}");
+        println!("advisor.model={model}");
+        if api_key.is_some() {
+            println!("advisor.api_key=<set>");
+        }
+        Ok(0)
+    }
+
+    fn config_advisor_mode(&self, args: &[String]) -> io::Result<i32> {
+        let Some(value) = args.first() else {
+            eprintln!("usage: minipaw config advisor mode <training|trial|work>");
+            return Ok(2);
+        };
+        let Some(mode) = AdvisorMode::parse(value) else {
+            eprintln!("unknown advisor mode: {value}");
+            return Ok(2);
+        };
+        match write_advisor_mode(&self.workspace, mode) {
+            Ok(()) => {
+                println!("advisor.mode={mode}");
+                Ok(0)
+            }
+            Err(err) => {
+                eprintln!("advisor mode failed: {err}");
+                Ok(2)
+            }
+        }
+    }
+
+    fn config_advisor_route(&self, args: &[String]) -> io::Result<i32> {
+        let (Some(class), Some(choice)) = (args.first(), args.get(1)) else {
+            eprintln!(
+                "usage: minipaw config advisor route <minihow|miniwhy|miniwhat> <primary|advisor>"
+            );
+            return Ok(2);
+        };
+        let Some(class) = MessageClass::parse(class) else {
+            eprintln!("unknown message class");
+            return Ok(2);
+        };
+        let Some(choice) = AgentChoice::parse(choice) else {
+            eprintln!("unknown agent choice");
+            return Ok(2);
+        };
+        match write_advisor_route(&self.workspace, class, choice) {
+            Ok(()) => {
+                println!("advisor.routing.{class}={choice}");
+                Ok(0)
+            }
+            Err(err) => {
+                eprintln!("advisor route failed: {err}");
+                Ok(2)
+            }
+        }
+    }
+
+    fn config_advisor_proposals(&self, args: &[String]) -> io::Result<i32> {
+        match args.first().map(String::as_str) {
+            None | Some("list") => {
+                let proposals = list_proposals(&self.workspace);
+                if proposals.is_empty() {
+                    println!("no advisor proposals");
+                } else {
+                    for proposal in proposals {
+                        println!("{}", proposal_line(&proposal));
+                    }
+                }
+                Ok(0)
+            }
+            Some("show") => {
+                let Some(id) = args.get(1) else {
+                    eprintln!("usage: minipaw config advisor proposals show <id>");
+                    return Ok(2);
+                };
+                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                    eprintln!("proposal not found: {id}");
+                    return Ok(2);
+                };
+                println!("id: {}", proposal.id);
+                println!("kind: {}", proposal.kind);
+                if let Some(class) = proposal.class {
+                    println!("class: {class}");
+                }
+                if let Some(task_id) = proposal.task_id {
+                    println!("task: {task_id}");
+                }
+                println!("created_at: {}", proposal.created_at);
+                println!("---");
+                println!("{}", proposal.body);
+                Ok(0)
+            }
+            Some("apply") => {
+                let Some(id) = args.get(1) else {
+                    eprintln!("usage: minipaw config advisor proposals apply <id>");
+                    return Ok(2);
+                };
+                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                    eprintln!("proposal not found: {id}");
+                    return Ok(2);
+                };
+                let prompts = PromptStore::install(&self.workspace)?;
+                match apply_proposal(&self.workspace, &prompts, &proposal) {
+                    Ok(outcome) => println!("applied {id}: {outcome}"),
+                    Err(err) => {
+                        eprintln!("apply failed: {err}");
+                        return Ok(2);
+                    }
+                }
+                Ok(0)
+            }
+            Some("reject") => {
+                let Some(id) = args.get(1) else {
+                    eprintln!("usage: minipaw config advisor proposals reject <id>");
+                    return Ok(2);
+                };
+                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                    eprintln!("proposal not found: {id}");
+                    return Ok(2);
+                };
+                reject_proposal(&proposal)?;
+                println!("rejected {id}");
+                Ok(0)
+            }
+            Some(other) => {
+                eprintln!("unknown advisor proposals subcommand: {other}");
                 Ok(2)
             }
         }
@@ -356,7 +753,11 @@ impl App {
         );
         println!(
             "telegram={} allowed_chats={}",
-            if telegram_configured { "configured" } else { "not-configured" },
+            if telegram_configured {
+                "configured"
+            } else {
+                "not-configured"
+            },
             join_chat_ids(&config.telegram_allowed_chats)
         );
         if read_stdin {
@@ -481,7 +882,9 @@ impl App {
                 }
                 None => {
                     eprintln!("ignored malformed gateway event: {trimmed}");
-                    eprintln!("expected: telegram <chat-id> <message> | agent <session-key> <message>");
+                    eprintln!(
+                        "expected: telegram <chat-id> <message> | agent <session-key> <message>"
+                    );
                 }
             }
 
@@ -553,6 +956,7 @@ impl App {
                     text,
                     context_id: Some(chat_id.to_string()),
                     source: "telegram".to_owned(),
+                    subclass: None,
                 };
                 let report = self.core.process(msg);
                 let reply = format_session_report(&report);
@@ -567,7 +971,9 @@ impl App {
                 );
                 if let Some(token) = telegram_token {
                     match send_message(token, chat_id, &reply) {
-                        Ok(()) => println!("gateway deliver channel=telegram to=telegram:{chat_id} sent=true"),
+                        Ok(()) => println!(
+                            "gateway deliver channel=telegram to=telegram:{chat_id} sent=true"
+                        ),
                         Err(err) => eprintln!("gateway telegram send failed: {err}"),
                     }
                 } else {
@@ -596,11 +1002,7 @@ impl App {
         Ok(())
     }
 
-    fn handle_simulated_agent_message(
-        &mut self,
-        session_key: &str,
-        text: &str,
-    ) -> io::Result<()> {
+    fn handle_simulated_agent_message(&mut self, session_key: &str, text: &str) -> io::Result<()> {
         let routed = format!(
             "[Inter-session message] sourceSessionKey={} isUser=false\n{}",
             session_key, text
@@ -621,6 +1023,7 @@ impl App {
             text: routed,
             context_id: Some(session_key.to_owned()),
             source: "agent".to_owned(),
+            subclass: None,
         };
         let report = self.core.process(msg);
         print_gateway_event(
@@ -647,7 +1050,9 @@ impl App {
         let default_url = current
             .map(|llm| llm.url.as_str())
             .unwrap_or("http://127.0.0.1:8080/v1");
-        let default_model = current.map(|llm| llm.model.as_str()).unwrap_or("local-model");
+        let default_model = current
+            .map(|llm| llm.model.as_str())
+            .unwrap_or("local-model");
 
         let provider = prompt_default("model provider", default_provider)?;
         let url = prompt_default("model url", default_url)?;
@@ -748,9 +1153,7 @@ impl App {
                 Ok(0)
             }
             Some("pair") => {
-                let Some(chat_id) =
-                    args.get(1).and_then(|v| v.parse::<i64>().ok())
-                else {
+                let Some(chat_id) = args.get(1).and_then(|v| v.parse::<i64>().ok()) else {
                     eprintln!("telegram pair requires a numeric chat id");
                     return Ok(2);
                 };
@@ -765,9 +1168,7 @@ impl App {
                 Ok(0)
             }
             Some("unpair") => {
-                let Some(chat_id) =
-                    args.get(1).and_then(|v| v.parse::<i64>().ok())
-                else {
+                let Some(chat_id) = args.get(1).and_then(|v| v.parse::<i64>().ok()) else {
                     eprintln!("telegram unpair requires a numeric chat id");
                     return Ok(2);
                 };
@@ -845,10 +1246,14 @@ impl App {
                                     text,
                                     context_id: Some(chat_id.to_string()),
                                     source: "telegram".to_owned(),
+                                    subclass: None,
                                 };
                                 let report = self.core.process(msg);
                                 let reply = format_session_report(&report);
-                                println!("telegram reply [{}] steps={}", report.class, report.steps);
+                                println!(
+                                    "telegram reply [{}] steps={}",
+                                    report.class, report.steps
+                                );
                                 match send_message(&token, chat_id, &reply) {
                                     Ok(()) => println!("telegram reply sent"),
                                     Err(err) => eprintln!("telegram send failed: {err}"),
@@ -915,6 +1320,56 @@ fn format_session_report(report: &SessionReport) -> String {
         reply.push_str("\n[truncated]");
     }
     reply
+}
+
+fn print_advisor_config(config: &crate::config::FileConfig) {
+    let Some(advisor) = &config.advisor else {
+        println!("advisor: not configured");
+        return;
+    };
+    println!("advisor.provider={}", advisor.agent.provider);
+    println!("advisor.url={}", advisor.agent.url);
+    println!("advisor.model={}", advisor.agent.model);
+    if advisor
+        .agent
+        .api_key
+        .as_ref()
+        .is_some_and(|key| !key.is_empty())
+    {
+        println!("advisor.api_key=<set>");
+    }
+    println!("advisor.mode={}", advisor.mode);
+    for class in [
+        MessageClass::MiniHow,
+        MessageClass::MiniWhy,
+        MessageClass::MiniWhat,
+    ] {
+        println!("advisor.routing.{class}={}", advisor.route_for(class));
+    }
+}
+
+fn proposal_line(proposal: &Proposal) -> String {
+    let mut line = format!("{} kind={}", proposal.id, proposal.kind);
+    if let Some(class) = proposal.class {
+        line.push_str(&format!(" class={class}"));
+    }
+    let summary = proposal.body.lines().next().unwrap_or("").trim();
+    if !summary.is_empty() {
+        line.push_str(" ");
+        line.push_str(&cap_inline(summary, 100));
+    }
+    line
+}
+
+fn cap_inline(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
 }
 
 fn pairing_chat_id(text: &str) -> Option<i64> {
@@ -1061,6 +1516,33 @@ fn quote_compact(value: &str) -> String {
     out
 }
 
+fn parse_task_new_args(args: &[String]) -> Option<(String, Option<String>)> {
+    let mut subclass = None;
+    let mut text_parts = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--subclass" {
+            let value = iter.next()?;
+            if value.trim().is_empty() {
+                return None;
+            }
+            subclass = Some(value.trim().to_owned());
+        } else {
+            text_parts.push(arg.as_str());
+        }
+    }
+    Some((text_parts.join(" "), subclass))
+}
+
+fn parse_csv_set(value: &str) -> HashSet<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn parse_task_id(value: &str) -> Option<crate::types::TaskId> {
     value
         .strip_prefix('t')
@@ -1109,7 +1591,10 @@ fn uninstall_from_env(workspace: &std::path::Path, args: &[String]) -> io::Resul
 
     let install_dir = workspace;
     if install_dir.as_os_str().is_empty() || install_dir == std::path::Path::new("/") {
-        eprintln!("refusing to uninstall from unsafe path: {}", install_dir.display());
+        eprintln!(
+            "refusing to uninstall from unsafe path: {}",
+            install_dir.display()
+        );
         return Ok(2);
     }
 
@@ -1339,6 +1824,22 @@ mod tests {
         let capped = cap_gateway_text("abcédef", 5);
 
         assert_eq!(capped, "abcé [truncated]");
+    }
+
+    #[test]
+    fn parses_task_new_subclass_flag() {
+        let args = vec![
+            "--subclass".to_owned(),
+            "transport".to_owned(),
+            "move".to_owned(),
+            "to".to_owned(),
+            "water".to_owned(),
+        ];
+
+        let (text, subclass) = parse_task_new_args(&args).unwrap();
+
+        assert_eq!(text, "move to water");
+        assert_eq!(subclass.as_deref(), Some("transport"));
     }
 
     #[test]

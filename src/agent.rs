@@ -257,9 +257,9 @@ impl AgentOrchestrator {
             MEMORY_DETAIL_LIMIT,
             MEMORY_DETAIL_BYTES,
         );
-        let mut plan = self
-            .planner
-            .plan_with_context(&task, input, pattern, &memory, &self.skills, llm);
+        let mut plan =
+            self.planner
+                .plan_with_context(&task, input, pattern, &memory, &self.skills, llm);
         self.execute_plan(task.id, &mut plan, pattern)
     }
 

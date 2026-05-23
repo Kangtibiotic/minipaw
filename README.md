@@ -81,6 +81,11 @@ minipaw gateway simulate            wait for simulated channel/agent messages
 minipaw onboarding                  configure model and channel
 minipaw uninstall                   remove minipaw install
 minipaw config check                validate config
+minipaw config show                 show model, advisor, and channel config
+minipaw config advisor set --provider <p> --url <u> --model <m> [--api-key <k>]
+minipaw config advisor mode <training|trial|work>
+minipaw config advisor route <minihow|miniwhy|miniwhat> <primary|advisor>
+minipaw config advisor proposals list|show|apply|reject [id]
 minipaw config telegram set --token <token> --chats <ids>
 minipaw config telegram pair <chat-id>
 minipaw config telegram unpair <chat-id>
@@ -198,6 +203,29 @@ minipaw config telegram pair <chat-id>
 ```
 
 Only someone with shell access to the minipaw machine can complete pairing.
+
+Advisor configuration:
+
+```sh
+minipaw config advisor set --provider openai --url https://api.openai.com/v1 --model advisor-model --api-key "$API_KEY"
+minipaw config set --provider qwen --url https://dashscope.aliyuncs.com/compatible-mode/v1 --model qwen3.5-flash --api-key "$QWEN_API_KEY"
+minipaw config advisor mode trial
+minipaw config advisor route miniwhy advisor
+minipaw config advisor proposals list
+```
+
+OpenAI-compatible endpoints can use provider names `openai`, `qwen`, `glm`,
+`zhipu`, `deepseek`, or `llamacpp`; the HTTP request format is the same.
+
+Advisor modes:
+
+- `work`: use the configured class routing only; no shadow review.
+- `trial`: serve through the configured route, run the other model as a shadow reviewer, and write prompt/skill proposals under `proposals/`.
+- `training`: serve with the advisor, shadow the primary, and apply safe prompt/skill advice directly.
+
+Prompts are materialized under `prompts/` in the minipaw workspace on first run.
+Advisor proposals can append a prompt rule or create an executable skill after
+operator review.
 
 `exec.run` remains disabled unless both `MINIPAW_ALLOW_EXEC=1` and the command
 name appears in `MINIPAW_EXEC_ALLOWLIST`.

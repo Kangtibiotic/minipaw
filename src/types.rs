@@ -49,7 +49,7 @@ pub struct Task {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessageClass {
     MiniHow,
     MiniWhy,
@@ -62,6 +62,70 @@ impl fmt::Display for MessageClass {
             Self::MiniHow => f.write_str("minihow"),
             Self::MiniWhy => f.write_str("miniwhy"),
             Self::MiniWhat => f.write_str("miniwhat"),
+        }
+    }
+}
+
+impl MessageClass {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minihow" | "how" => Some(Self::MiniHow),
+            "miniwhy" | "why" => Some(Self::MiniWhy),
+            "miniwhat" | "what" => Some(Self::MiniWhat),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisorMode {
+    Training,
+    Trial,
+    Work,
+}
+
+impl fmt::Display for AdvisorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Training => f.write_str("training"),
+            Self::Trial => f.write_str("trial"),
+            Self::Work => f.write_str("work"),
+        }
+    }
+}
+
+impl AdvisorMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "training" | "train" => Some(Self::Training),
+            "trial" | "shadow" => Some(Self::Trial),
+            "work" | "serve" | "working" => Some(Self::Work),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentChoice {
+    Primary,
+    Advisor,
+}
+
+impl fmt::Display for AgentChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Primary => f.write_str("primary"),
+            Self::Advisor => f.write_str("advisor"),
+        }
+    }
+}
+
+impl AgentChoice {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "primary" | "local" | "small" => Some(Self::Primary),
+            "advisor" | "remote" | "large" => Some(Self::Advisor),
+            _ => None,
         }
     }
 }

@@ -85,7 +85,8 @@ fn text_contains_path(text: &str) -> bool {
     text.split_whitespace().any(|token| {
         token.contains('/') || token.contains('\\') || {
             let dot = token.rfind('.');
-            dot.map(|pos| pos > 0 && pos < token.len() - 1).unwrap_or(false)
+            dot.map(|pos| pos > 0 && pos < token.len() - 1)
+                .unwrap_or(false)
         }
     })
 }
@@ -356,8 +357,14 @@ mod tests {
     #[test]
     fn classifies_slash_command_as_action() {
         assert_eq!(classify_message_kind("/ls src"), MessageKind::Action);
-        assert_eq!(classify_message_kind("/read README.md"), MessageKind::Action);
-        assert_eq!(classify_message_kind("/exec git status"), MessageKind::Action);
+        assert_eq!(
+            classify_message_kind("/read README.md"),
+            MessageKind::Action
+        );
+        assert_eq!(
+            classify_message_kind("/exec git status"),
+            MessageKind::Action
+        );
         assert_eq!(classify_message_kind("/help"), MessageKind::Knowledge);
     }
 
@@ -365,14 +372,20 @@ mod tests {
     fn classifies_natural_language_action() {
         assert_eq!(classify_message_kind("list src"), MessageKind::Action);
         assert_eq!(classify_message_kind("ls ."), MessageKind::Action);
-        assert_eq!(classify_message_kind("read src/main.rs"), MessageKind::Action);
+        assert_eq!(
+            classify_message_kind("read src/main.rs"),
+            MessageKind::Action
+        );
         assert_eq!(classify_message_kind("read README.md"), MessageKind::Action);
         assert_eq!(classify_message_kind("run git status"), MessageKind::Action);
     }
 
     #[test]
     fn classifies_indirect_action_phrases() {
-        assert_eq!(classify_message_kind("can you list src"), MessageKind::Action);
+        assert_eq!(
+            classify_message_kind("can you list src"),
+            MessageKind::Action
+        );
         assert_eq!(
             classify_message_kind("please run git status"),
             MessageKind::Action
@@ -390,7 +403,10 @@ mod tests {
             normalize_action_text("please read src/main.rs"),
             "read src/main.rs"
         );
-        assert_eq!(normalize_action_text("could you please run git status"), "run git status");
+        assert_eq!(
+            normalize_action_text("could you please run git status"),
+            "run git status"
+        );
         assert_eq!(normalize_action_text("list src"), "list src");
     }
 

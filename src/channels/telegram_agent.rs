@@ -1,5 +1,5 @@
-use crate::channels::AgentHandler;
 use crate::channels::telegram::send_message;
+use crate::channels::AgentHandler;
 
 pub struct TelegramAgent {
     token: String,

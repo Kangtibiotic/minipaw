@@ -27,8 +27,8 @@ pub fn request(req: Request) -> Result<String, String> {
         .next()
         .ok_or_else(|| "dns: no address resolved".to_owned())?;
 
-    let tcp = TcpStream::connect_timeout(&addr, req.timeout)
-        .map_err(|err| format!("connect: {err}"))?;
+    let tcp =
+        TcpStream::connect_timeout(&addr, req.timeout).map_err(|err| format!("connect: {err}"))?;
     tcp.set_read_timeout(Some(req.timeout))
         .map_err(|err| format!("set_read_timeout: {err}"))?;
     tcp.set_write_timeout(Some(req.timeout))
@@ -131,7 +131,9 @@ fn parse_response(raw: &[u8]) -> Result<String, String> {
     let body = &raw[header_end + 4..];
 
     let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| "http: missing status line".to_owned())?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "http: missing status line".to_owned())?;
     let mut status_parts = status_line.split(' ');
     let _version = status_parts.next();
     let status_text = status_parts
@@ -148,7 +150,10 @@ fn parse_response(raw: &[u8]) -> Result<String, String> {
             let name_lc = name.trim().to_ascii_lowercase();
             let value_t = value.trim();
             if name_lc == "transfer-encoding" {
-                if value_t.split(',').any(|p| p.trim().eq_ignore_ascii_case("chunked")) {
+                if value_t
+                    .split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("chunked"))
+                {
                     chunked = true;
                 }
             } else if name_lc == "content-length" {
@@ -198,8 +203,7 @@ fn decode_chunked(raw: &[u8]) -> Result<String, String> {
             .map_err(|err| format!("chunked: bad size {size_text:?}: {err}"))?;
         rest = &rest[crlf + 2..];
         if size == 0 {
-            return String::from_utf8(out)
-                .map_err(|err| format!("chunked: body not utf8: {err}"))
+            return String::from_utf8(out).map_err(|err| format!("chunked: body not utf8: {err}"));
         }
         if rest.len() < size + 2 {
             return Err("chunked: truncated chunk".to_owned());

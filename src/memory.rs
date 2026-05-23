@@ -748,10 +748,7 @@ pub mod sqlite {
         }
 
         fn delete_fact(&mut self, key: &str) {
-            let _ = self.exec(&format!(
-                "DELETE FROM facts WHERE key={};",
-                sql_quote(key)
-            ));
+            let _ = self.exec(&format!("DELETE FROM facts WHERE key={};", sql_quote(key)));
         }
 
         fn memory_index(&self, query: &str, limit: usize) -> Vec<MemoryIndexEntry> {
