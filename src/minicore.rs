@@ -339,6 +339,10 @@ impl MiniCore {
         trace
     }
 
+    pub fn clear_robot_state(&self) {
+        let _ = fs::remove_file(robot_state_file(&self.prompts));
+    }
+
     pub fn ask_advisor_critique(
         &mut self,
         task: &str,

@@ -61,6 +61,7 @@ pub fn run_critique_training(
     let mut records = Vec::with_capacity(cases.len());
     for case in cases {
         println!("train critique case={} subclass={}", case.id, case.subclass);
+        core.clear_robot_state();
         let primary_trace = core.run_eval(AgentChoice::Primary, &case.task, Some(&case.subclass));
         let advisor_trace = core.run_eval(AgentChoice::Advisor, &case.task, Some(&case.subclass));
         let rubric = case.rubric_text();
