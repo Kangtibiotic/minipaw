@@ -27,6 +27,16 @@
 
 关键点：batch1 的 14 条 advisor 规则如果全部保留，分数反而从 65.0 掉到 57.5。原因是规则太多、太长、太局部，会干扰小模型原本已经能做对的题。v4 只保留少数通用规则，分数涨到 70.0。
 
+## Held-out test
+
+v4 规则确定后，又跑了未参与规则筛选的 test split：
+
+| 集合 | 样本 | Pass | Partial | Fail | 分数 |
+|---|---:|---:|---:|---:|---:|
+| test split | 25 | 14 | 6 | 5 | 68.0 |
+
+这个分数比 validation 低 2 分，说明规则不是只背验证集，但 test 中还有没覆盖到的问题，尤其是回基站、威胁响应、条件充电、路线目标名保留。
+
 ## v4 新增能力
 
 ### 侦察报告
@@ -64,10 +74,17 @@
 
 这些不是“答案完全不会”，更多是小模型没有稳定执行完整流程。下一轮训练应该专门解决“即使答案显然，也必须跑完判分需要的工具链”。
 
+test split 里也有类似现象：
+
+- B01/B03：工具链基本完成，但最终答案漏写目标名 `water`/`ridge`。
+- C10：没有近距离威胁时，模型跳过了消息发送和机动步骤。
+- D07/H04：回基站流程会循环太久，最后没完成 dock。
+- G01：计算题仍会少一次 python 计算，工具调用数不够。
+
 ## 当前可复现文件
 
 - 方法说明 HTML：`reports/advisor_method.html`
 - 本报告：`reports/xiangfu_advisor_training_0523.zh.md`
 - 训练批改报告：`pawbench/results/xiangfu_training_batch1_0523.md`
 - v4 验证结果：`pawbench/results/xiangfu_v4_validation_0523/summary.md`
-
+- v4 test 结果：`pawbench/results/xiangfu_v4_test_0523/summary.md`
