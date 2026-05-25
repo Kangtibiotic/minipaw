@@ -78,6 +78,33 @@ fn extract_project_flag(args: &[String]) -> (Option<std::path::PathBuf>, Vec<Str
     (project, out)
 }
 
+/// Read one line from `reader` as a `String`, decoding bytes with
+/// `from_utf8_lossy`. Returns `Ok(None)` at EOF.
+///
+/// `BufRead::lines()` errors hard on the first non-UTF-8 byte (kind:
+/// InvalidData, message: "stream did not contain valid UTF-8"). That's
+/// fatal for interactive REPLs: a Windows IME that briefly leaks GBK
+/// bytes, a stray paste, or any encoding mismatch on the terminal side
+/// would propagate an `io::Error` all the way to `main` and tear down
+/// the session. Other agent CLIs (Node-based tools, anything built on
+/// readline) avoid this by reading raw bytes and converting lossily —
+/// invalid bytes become U+FFFD replacement characters, the line still
+/// flows through.
+fn read_lossy_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+    let n = reader.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Build the confirmer to install on `ToolPolicy` based on env state.
 ///
 /// - `MINIPAW_CONFIRM_WRITES` unset → no confirmer (legacy behavior; edits
@@ -271,23 +298,15 @@ impl App {
 
     fn repl(&mut self) -> io::Result<i32> {
         let stdin = io::stdin();
+        let mut reader = stdin.lock();
         let mut stdout = io::stdout();
         writeln!(stdout, "minicore ready. Type /help for commands, /quit to exit.")?;
         write!(stdout, "> ")?;
         stdout.flush()?;
 
-        for line in stdin.lock().lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(err) => {
-                    // Don't kill the REPL over a single bad byte (e.g.
-                    // non-UTF-8 paste, terminal in latin-1, a function-key
-                    // escape sequence). Skip the line and keep prompting.
-                    eprintln!("warning: skipped input line ({err})");
-                    write!(stdout, "> ")?;
-                    stdout.flush()?;
-                    continue;
-                }
+        loop {
+            let Some(line) = read_lossy_line(&mut reader)? else {
+                break;
             };
             let input = line.trim();
             if input == "/quit" || input == "/exit" {
@@ -1022,14 +1041,11 @@ impl App {
         println!("input: /quit");
 
         let stdin = io::stdin();
+        let mut reader = stdin.lock();
         let mut processed = 0usize;
-        for line in stdin.lock().lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(err) => {
-                    eprintln!("warning: skipped gateway input line ({err})");
-                    continue;
-                }
+        loop {
+            let Some(line) = read_lossy_line(&mut reader)? else {
+                break;
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1589,23 +1605,16 @@ fn spawn_gateway_stdin_reader() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(line) => {
+        let mut reader = stdin.lock();
+        loop {
+            match read_lossy_line(&mut reader) {
+                Ok(Some(line)) => {
                     if tx.send(line).is_err() {
                         break;
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                    // Non-UTF-8 byte on stdin. The reader itself is still
-                    // fine, so keep going — dropping the offending line is
-                    // strictly better than tearing down the whole gateway.
-                    eprintln!("warning: gateway dropped non-UTF-8 stdin line");
-                }
-                Err(_) => {
-                    // Genuine I/O failure (broken pipe, etc.). Bail.
-                    break;
-                }
+                Ok(None) => break,    // EOF
+                Err(_) => break,      // genuine I/O failure (pipe broken, etc.)
             }
         }
     });
@@ -1928,6 +1937,51 @@ fn open_llm(config: &AgentConfig) -> Box<dyn LlmClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_lossy_line_handles_plain_ascii() {
+        let mut r = Cursor::new(b"hello\n".to_vec());
+        assert_eq!(read_lossy_line(&mut r).unwrap(), Some("hello".to_owned()));
+        assert_eq!(read_lossy_line(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn read_lossy_line_preserves_valid_utf8_chinese() {
+        // "你好" in UTF-8 is e4 bd a0 e5 a5 bd
+        let mut r = Cursor::new(b"\xe4\xbd\xa0\xe5\xa5\xbd\n".to_vec());
+        assert_eq!(read_lossy_line(&mut r).unwrap(), Some("你好".to_owned()));
+    }
+
+    #[test]
+    fn read_lossy_line_replaces_invalid_bytes_instead_of_erroring() {
+        // c4 e3 ba c3 is "你好" in GBK — not valid UTF-8. The lossy
+        // reader must not error; bad bytes become the U+FFFD replacement
+        // character so the line still flows through.
+        let mut r = Cursor::new(b"\xc4\xe3\xba\xc3\n".to_vec());
+        let line = read_lossy_line(&mut r).unwrap().unwrap();
+        assert!(
+            line.contains('\u{FFFD}'),
+            "expected replacement chars in lossy line; got {line:?}"
+        );
+        // Critically: did NOT error out.
+    }
+
+    #[test]
+    fn read_lossy_line_handles_crlf() {
+        let mut r = Cursor::new(b"windows\r\nunix\n".to_vec());
+        assert_eq!(read_lossy_line(&mut r).unwrap(), Some("windows".to_owned()));
+        assert_eq!(read_lossy_line(&mut r).unwrap(), Some("unix".to_owned()));
+    }
+
+    #[test]
+    fn read_lossy_line_keeps_running_after_bad_line() {
+        // A bad line followed by a good one: the bad line is preserved
+        // (lossy) and the good line is read normally on the next call.
+        let mut r = Cursor::new(b"\xc4\xe3\nclean\n".to_vec());
+        assert!(read_lossy_line(&mut r).unwrap().is_some());
+        assert_eq!(read_lossy_line(&mut r).unwrap(), Some("clean".to_owned()));
+    }
 
     #[test]
     fn parses_simulated_telegram_event() {
