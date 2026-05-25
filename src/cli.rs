@@ -277,7 +277,18 @@ impl App {
         stdout.flush()?;
 
         for line in stdin.lock().lines() {
-            let line = line?;
+            let line = match line {
+                Ok(l) => l,
+                Err(err) => {
+                    // Don't kill the REPL over a single bad byte (e.g.
+                    // non-UTF-8 paste, terminal in latin-1, a function-key
+                    // escape sequence). Skip the line and keep prompting.
+                    eprintln!("warning: skipped input line ({err})");
+                    write!(stdout, "> ")?;
+                    stdout.flush()?;
+                    continue;
+                }
+            };
             let input = line.trim();
             if input == "/quit" || input == "/exit" {
                 break;
@@ -1013,7 +1024,13 @@ impl App {
         let stdin = io::stdin();
         let mut processed = 0usize;
         for line in stdin.lock().lines() {
-            let line = line?;
+            let line = match line {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("warning: skipped gateway input line ({err})");
+                    continue;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1573,11 +1590,22 @@ fn spawn_gateway_stdin_reader() -> mpsc::Receiver<String> {
     thread::spawn(move || {
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if tx.send(line).is_err() {
-                break;
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    // Non-UTF-8 byte on stdin. The reader itself is still
+                    // fine, so keep going — dropping the offending line is
+                    // strictly better than tearing down the whole gateway.
+                    eprintln!("warning: gateway dropped non-UTF-8 stdin line");
+                }
+                Err(_) => {
+                    // Genuine I/O failure (broken pipe, etc.). Bail.
+                    break;
+                }
             }
         }
     });
