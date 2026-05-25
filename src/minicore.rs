@@ -555,7 +555,9 @@ impl MiniCore {
         record_memory: bool,
         subclass: Option<&str>,
     ) -> SessionTrace {
-        let workspace = self.tools.policy().workspace.display().to_string();
+        let policy = self.tools.policy();
+        let workspace = policy.workspace.display().to_string();
+        let project_root = policy.project_root.display().to_string();
         let skills_index = self.skills.index_text();
         let system = self.prompts.render_with_subclass(
             MessageClass::MiniHow,
@@ -563,7 +565,12 @@ impl MiniCore {
             &[
                 ("soul", SOUL),
                 ("os", &self.os_info),
-                ("workspace", &workspace),
+                // {{workspace}} historically meant "the dir relative paths resolve
+                // against" — that is now project_root. Keep the name for prompt
+                // back-compat; expose the runtime location separately as
+                // {{runtime}} for the rare prompts that want it.
+                ("workspace", &project_root),
+                ("runtime", &workspace),
                 ("skills", &skills_index),
             ],
         );
@@ -864,17 +871,23 @@ impl MiniCore {
 }
 
 /// Collect EXEC: / DONE: directives from an LLM response in document order.
-/// An EXEC: directive may span multiple lines when its first line has
-/// unbalanced quotes — typical when the model writes
+/// An EXEC: directive may span multiple lines in two cases:
 ///
-///     EXEC: python3 -c "
-///     import sys
-///     ...
-///     "
+/// 1. The first line has unbalanced quotes — typical of multi-line python:
 ///
-/// The collector keeps appending subsequent lines (joined by '\n') until the
-/// quoting balances or another directive line is reached. DONE: never spans
-/// multiple lines (everything after DONE: is the final answer payload).
+///         EXEC: python3 -c "
+///         import sys
+///         ...
+///         "
+///
+/// 2. The body contains an open `<<<TAG` heredoc marker (used by the `edit`
+///    verb) — accumulation continues until a line containing only `TAG` is
+///    seen, even if the payload includes lines starting with `EXEC:` or
+///    `DONE:`.
+///
+/// The collector keeps appending subsequent lines (joined by '\n') until
+/// neither condition holds. DONE: never spans multiple lines (everything
+/// after `DONE:` is the final answer payload).
 fn collect_directives(response: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let lines: Vec<&str> = response.lines().collect();
@@ -892,13 +905,44 @@ fn collect_directives(response: &str) -> Vec<String> {
             let mut buf = trimmed.to_owned();
             let body_start = "EXEC:".len();
             i += 1;
-            while quote_balance(&buf[body_start..]) != 0 && i < lines.len() {
-                let next_trimmed = lines[i].trim_start();
-                if next_trimmed.starts_with("EXEC:") || next_trimmed.starts_with("DONE:") {
+            loop {
+                if i >= lines.len() {
+                    break;
+                }
+                let body = &buf[body_start..];
+                let in_heredoc = heredoc_is_open(body);
+                let in_quote = quote_balance(body) != 0;
+                let next = lines[i];
+                let next_trimmed = next.trim_start();
+                // Look ahead: does the next line itself OPEN a heredoc? We need
+                // this because a verb like `edit src/foo.rs` puts its first
+                // `<<<OLD` on the line *after* the verb, so at the moment we
+                // decide whether to consume that line the current buf body is
+                // still empty of any open markers.
+                let next_opens_heredoc = next_trimmed
+                    .strip_prefix("<<<")
+                    .map(|tag| {
+                        !tag.is_empty()
+                            && tag
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c == '_')
+                    })
+                    .unwrap_or(false);
+                if !in_heredoc && !in_quote && !next_opens_heredoc {
+                    break;
+                }
+                // Inside a heredoc, ANY line is content — even `EXEC:` / `DONE:`
+                // (the directive markers can legitimately appear inside
+                // replacement payloads). Outside a heredoc the original
+                // stop-on-directive behavior applies.
+                if !in_heredoc
+                    && !next_opens_heredoc
+                    && (next_trimmed.starts_with("EXEC:") || next_trimmed.starts_with("DONE:"))
+                {
                     break;
                 }
                 buf.push('\n');
-                buf.push_str(lines[i]);
+                buf.push_str(next);
                 i += 1;
             }
             out.push(buf);
@@ -907,6 +951,30 @@ fn collect_directives(response: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+/// True when `text` contains an unclosed `<<<TAG` heredoc marker (tag is any
+/// run of ASCII uppercase + underscore). Used by the directive collector to
+/// keep accumulating EXEC body lines through multi-line replacement payloads.
+fn heredoc_is_open(text: &str) -> bool {
+    let mut open: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(tag) = trimmed.strip_prefix("<<<") {
+            if !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c == '_')
+            {
+                open.push(tag);
+                continue;
+            }
+        }
+        if let Some(idx) = open.iter().rposition(|t| *t == trimmed) {
+            open.remove(idx);
+        }
+    }
+    !open.is_empty()
 }
 
 /// Track unbalanced quote state ignoring backslash-escaped quote chars.
@@ -987,4 +1055,55 @@ fn detect_os_info() -> String {
         }
     }
     "Unix".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_directives_accumulates_through_heredoc_body() {
+        let response = "preamble\nEXEC: edit src/foo.rs\n<<<OLD\nold line one\nold line two\nOLD\n<<<NEW\nnew line\nNEW\nDONE: edited";
+        let directives = collect_directives(response);
+        assert_eq!(directives.len(), 2);
+        assert!(
+            directives[0].contains("<<<OLD") && directives[0].contains("<<<NEW"),
+            "EXEC body lost its heredoc blocks: {:?}",
+            directives[0]
+        );
+        assert!(directives[0].contains("old line two"));
+        assert!(directives[0].contains("new line"));
+        assert!(directives[1].starts_with("DONE:"));
+    }
+
+    #[test]
+    fn collect_directives_treats_directive_lines_inside_heredoc_as_payload() {
+        // The model wants to replace text that itself looks like a directive
+        // line (e.g. when editing prompt files). The collector must NOT split
+        // on those inner EXEC:/DONE: tokens.
+        let response = "EXEC: edit x\n<<<OLD\nEXEC: nope\nDONE: nope\nOLD\n<<<NEW\nreplacement\nNEW";
+        let directives = collect_directives(response);
+        assert_eq!(directives.len(), 1, "got: {directives:?}");
+        assert!(directives[0].contains("EXEC: nope"));
+        assert!(directives[0].contains("DONE: nope"));
+    }
+
+    #[test]
+    fn collect_directives_still_supports_quoted_multiline_python() {
+        // Pre-existing quote-continuation behavior must not regress.
+        let response = "EXEC: python3 -c \"\nimport sys\nprint(sys.version)\n\"";
+        let directives = collect_directives(response);
+        assert_eq!(directives.len(), 1);
+        assert!(directives[0].contains("import sys"));
+    }
+
+    #[test]
+    fn heredoc_open_tracks_nested_tags() {
+        assert!(heredoc_is_open("<<<OLD\nstuff"));
+        assert!(!heredoc_is_open("<<<OLD\nstuff\nOLD"));
+        assert!(heredoc_is_open("<<<OLD\nstuff\nOLD\n<<<NEW\nthing"));
+        assert!(!heredoc_is_open("<<<OLD\nx\nOLD\n<<<NEW\ny\nNEW"));
+        // Lowercase tags don't count as heredocs.
+        assert!(!heredoc_is_open("<<<old\nstuff"));
+    }
 }

@@ -347,12 +347,14 @@ mod tests {
             Box::new(InMemoryStore::new(8)),
             ToolRunner::new(ToolPolicy {
                 workspace: PathBuf::from("."),
+                project_root: PathBuf::from("."),
                 max_file_bytes: 1024,
                 max_output_bytes: 4096,
                 timeout: Duration::from_secs(1),
                 allow_exec: false,
                 allowed_exec: BTreeSet::new(),
                 skill_exec: BTreeSet::new(),
+                confirmer: None,
             }),
             crate::skills::SkillRegistry::default(),
         )

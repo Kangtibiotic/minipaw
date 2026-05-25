@@ -8,7 +8,12 @@ use crate::types::{AdvisorMode, AgentChoice, MessageClass};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    /// Runtime workspace (`~/.minipaw`): prompts, skills, memory, binary.
     pub workspace: PathBuf,
+    /// Target project directory: where file reads/edits and tool execs land.
+    /// Defaults to `workspace` when no project is in play (preserves
+    /// pre-Phase-0 behavior for non-coding use).
+    pub project_root: PathBuf,
     pub history_limit: usize,
     pub max_file_bytes: usize,
     pub max_tool_output_bytes: usize,
@@ -71,10 +76,16 @@ pub struct FileConfig {
 
 impl AgentConfig {
     pub fn constrained(workspace: PathBuf) -> Self {
+        let project_root = workspace.clone();
         Self {
             workspace,
+            project_root,
             history_limit: 16,
-            max_file_bytes: 16 * 1024,
+            // Default cap covers all of minipaw's own source files (the
+            // largest, src/cli.rs, is ~70 KB). Operators that want stricter
+            // bounds on smaller hardware can override via
+            // MINIPAW_MAX_FILE_BYTES.
+            max_file_bytes: 256 * 1024,
             max_tool_output_bytes: 24 * 1024,
             tool_timeout: Duration::from_secs(10),
             allow_exec: true,
@@ -88,7 +99,13 @@ impl AgentConfig {
 
     pub fn from_env(workspace: PathBuf) -> Self {
         let mut config = Self::constrained(workspace);
+        config.project_root = resolve_project_root(&config.workspace);
         let file_config = read_file_config(&config.workspace);
+        if let Ok(value) = env::var("MINIPAW_MAX_FILE_BYTES") {
+            if let Ok(parsed) = value.trim().parse::<usize>() {
+                config.max_file_bytes = parsed;
+            }
+        }
         if env::var("MINIPAW_ALLOW_EXEC").is_ok() {
             config.allow_exec = env_bool("MINIPAW_ALLOW_EXEC");
         }
@@ -125,6 +142,32 @@ pub fn default_workspace() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|_| env::var("HOME").map(|home| PathBuf::from(home).join(".minipaw")))
         .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Pick the directory that file ops, search, and exec should operate on.
+///
+/// Resolution order:
+/// 1. `MINIPAW_PROJECT` env var, if set and non-empty.
+/// 2. Current working directory, when it contains `Cargo.toml` (heuristic for
+///    a Rust project root — minipaw's self-improvement use case).
+/// 3. Fallback to `workspace`, which preserves the pre-Phase-0 behavior so
+///    non-coding deployments keep working without configuration.
+///
+/// The CLI layer can override the result by writing to `config.project_root`
+/// after `from_env` returns (e.g. when a `--project <path>` flag is passed).
+pub fn resolve_project_root(workspace: &std::path::Path) -> PathBuf {
+    if let Ok(value) = env::var("MINIPAW_PROJECT") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() {
+            return cwd;
+        }
+    }
+    workspace.to_path_buf()
 }
 
 pub fn read_file_config(workspace: &std::path::Path) -> FileConfig {
@@ -603,6 +646,55 @@ fn env_list(name: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_project_root_prefers_env_var() {
+        // Snapshot + clear so the test is hermetic regardless of caller env.
+        let prev = env::var("MINIPAW_PROJECT").ok();
+        // SAFETY: tests in this crate share a process; we restore the value below.
+        unsafe { env::set_var("MINIPAW_PROJECT", "/tmp/some-explicit-project") };
+
+        let workspace = std::path::PathBuf::from("/some/workspace");
+        let resolved = resolve_project_root(&workspace);
+        assert_eq!(resolved, std::path::PathBuf::from("/tmp/some-explicit-project"));
+
+        // Empty value must be ignored, falling through to the next rule.
+        unsafe { env::set_var("MINIPAW_PROJECT", "   ") };
+        let resolved = resolve_project_root(&workspace);
+        // CWD may or may not have a Cargo.toml; both outcomes are valid as long
+        // as the resolver did NOT honor the whitespace-only env var.
+        assert_ne!(resolved, std::path::PathBuf::from("   "));
+
+        match prev {
+            Some(v) => unsafe { env::set_var("MINIPAW_PROJECT", v) },
+            None => unsafe { env::remove_var("MINIPAW_PROJECT") },
+        }
+    }
+
+    #[test]
+    fn resolve_project_root_falls_back_to_workspace_when_no_cargo_toml() {
+        let prev = env::var("MINIPAW_PROJECT").ok();
+        unsafe { env::remove_var("MINIPAW_PROJECT") };
+
+        // Use a tempdir as CWD that we know has no Cargo.toml.
+        let tmp = std::env::temp_dir().join(format!("minipaw-noproject-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let prev_cwd = env::current_dir().ok();
+        env::set_current_dir(&tmp).unwrap();
+
+        let workspace = std::path::PathBuf::from("/explicit/workspace");
+        let resolved = resolve_project_root(&workspace);
+        assert_eq!(resolved, workspace);
+
+        if let Some(cwd) = prev_cwd {
+            let _ = env::set_current_dir(cwd);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        match prev {
+            Some(v) => unsafe { env::set_var("MINIPAW_PROJECT", v) },
+            None => {}
+        }
+    }
 
     #[test]
     fn extracts_primary_config() {

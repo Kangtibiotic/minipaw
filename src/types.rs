@@ -161,8 +161,48 @@ impl fmt::Display for AgentPattern {
 pub enum PlanStepKind {
     Answer(String),
     ReadFile(String),
+    /// Read a 1-indexed inclusive line range from `path`. `start` and `end`
+    /// are `Option` so callers can say "from line A to end of file" (end =
+    /// None) or "from start to line B" (start = None). When both are None
+    /// this is equivalent to a plain `ReadFile`.
+    ReadFileRange {
+        path: String,
+        start: Option<usize>,
+        end: Option<usize>,
+    },
     ListDir(String),
+    /// Literal-substring search across a directory tree. Skips noisy
+    /// directories (`.git/`, `target/`, etc.) and binary files. Output is
+    /// `path:line:text`, capped at a fixed number of matches.
+    Grep {
+        pattern: String,
+        path: String,
+        case_insensitive: bool,
+    },
+    /// Glob-style filename search rooted at `path`. Supports `*` and `?`.
+    /// Skips the same noisy directories as `Grep`.
+    Find { name_pattern: String, path: String },
     Exec { program: String, args: Vec<String> },
+    /// Exact-string replacement in a single file. `old` must appear in `path`
+    /// either exactly once (when `replace_all` is false) or one-or-more times
+    /// (when true); other counts are an error. The runner writes via tempfile +
+    /// rename in the same directory so the file is never half-updated.
+    Edit {
+        path: String,
+        old: String,
+        new: String,
+        replace_all: bool,
+    },
+    /// Create a new file with the given body. Refuses to clobber an existing
+    /// path unless `force` is set — the safe story is "use `edit` to modify
+    /// existing files, `write` only for creation." Parent directories are
+    /// created on demand. The write goes through tempfile + rename in the
+    /// destination directory.
+    Write {
+        path: String,
+        body: String,
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

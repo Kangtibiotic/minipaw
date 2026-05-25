@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::types::MessageClass;
 
 const MINIHOW_DEFAULT: &str = include_str!("../prompts/minihow.md");
+const MINIHOW_CODING_DEFAULT: &str = include_str!("../prompts/minihow.coding.md");
 const MINIWHY_DEFAULT: &str = include_str!("../prompts/miniwhy.md");
 const MINIWHAT_DEFAULT: &str = include_str!("../prompts/miniwhat.md");
 const ADJUST_META_DEFAULT: &str = include_str!("../prompts/adjust-meta.md");
@@ -151,6 +152,7 @@ impl PromptStore {
 fn default_files() -> &'static [(&'static str, &'static str)] {
     &[
         ("minihow.md", MINIHOW_DEFAULT),
+        ("minihow.coding.md", MINIHOW_CODING_DEFAULT),
         ("miniwhy.md", MINIWHY_DEFAULT),
         ("miniwhat.md", MINIWHAT_DEFAULT),
         ("adjust-meta.md", ADJUST_META_DEFAULT),
@@ -214,6 +216,51 @@ mod tests {
     #[test]
     fn next_rule_number_starts_at_one_when_no_rules() {
         assert_eq!(next_rule_number("no rules here"), 1);
+    }
+
+    #[test]
+    fn coding_overlay_is_installed_and_renders_under_minihow() {
+        let dir = std::env::temp_dir().join(format!("minipaw-coding-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PromptStore::install(&dir).unwrap();
+
+        // The coding overlay is materialized to disk by install().
+        let overlay_path = dir.join("prompts").join("minihow.coding.md");
+        assert!(overlay_path.exists(), "minihow.coding.md not installed");
+        let overlay_text = fs::read_to_string(&overlay_path).unwrap();
+        assert!(
+            overlay_text.contains("Coding rules:"),
+            "overlay missing the expected header"
+        );
+
+        // render_with_subclass(MiniHow, Some("coding"), ...) appends the overlay
+        // under a delimited section so the model can distinguish it from the
+        // base prompt.
+        let rendered = store.render_with_subclass(
+            MessageClass::MiniHow,
+            Some("coding"),
+            &[("soul", "(soul)"), ("os", "linux"), ("workspace", "/tmp"), ("skills", "")],
+        );
+        assert!(
+            rendered.contains("Subclass rules (coding):"),
+            "rendered prompt missing subclass delimiter"
+        );
+        assert!(
+            rendered.contains("Coding rules:"),
+            "rendered prompt missing overlay body"
+        );
+
+        // Without a subclass, render() returns just the base minihow prompt —
+        // no leak from the overlay.
+        let base = store.render_with_subclass(
+            MessageClass::MiniHow,
+            None,
+            &[("soul", "(soul)"), ("os", "linux"), ("workspace", "/tmp"), ("skills", "")],
+        );
+        assert!(!base.contains("Subclass rules (coding):"));
+        assert!(!base.contains("Coding rules:"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

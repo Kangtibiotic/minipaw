@@ -28,18 +28,104 @@ use crate::skills::SkillRegistry;
 use crate::tools::{ToolPolicy, ToolRunner};
 
 pub fn run_from_env() -> io::Result<i32> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
     let workspace = env::var("MINIPAW_WORKSPACE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| default_workspace());
-    if matches!(args.first().map(String::as_str), Some("uninstall")) {
-        return uninstall_from_env(&workspace, &args[1..]);
+    if matches!(raw_args.first().map(String::as_str), Some("uninstall")) {
+        return uninstall_from_env(&workspace, &raw_args[1..]);
     }
 
+    // Strip `--project <path>` from the argv so subcommands never see it; the
+    // override is applied to AgentConfig directly. Keep the rest of argv
+    // verbatim for the existing manual argparse.
+    let (project_override, args) = extract_project_flag(&raw_args);
+
     std::fs::create_dir_all(&workspace)?;
-    let config = AgentConfig::from_env(workspace);
+    let mut config = AgentConfig::from_env(workspace);
+    if let Some(project) = project_override {
+        config.project_root = project;
+    }
     let mut app = App::new(config);
     app.run(&args)
+}
+
+fn extract_project_flag(args: &[String]) -> (Option<std::path::PathBuf>, Vec<String>) {
+    let mut project: Option<std::path::PathBuf> = None;
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {
+                if let Some(value) = args.get(i + 1) {
+                    project = Some(std::path::PathBuf::from(value));
+                    i += 2;
+                    continue;
+                }
+                eprintln!("--project requires a value");
+                i += 1;
+            }
+            s if s.starts_with("--project=") => {
+                project = Some(std::path::PathBuf::from(&s["--project=".len()..]));
+                i += 1;
+            }
+            _ => {
+                out.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    (project, out)
+}
+
+/// Build the confirmer to install on `ToolPolicy` based on env state.
+///
+/// - `MINIPAW_CONFIRM_WRITES` unset → no confirmer (legacy behavior; edits
+///   apply immediately). This keeps single-shot runs and tests friction-free.
+/// - Set + interactive stdin → install the stdin prompt.
+/// - Set + non-interactive stdin → install a deny-all confirmer and warn at
+///   startup. The operator asked for confirmation; if we can't actually
+///   confirm, the safe default is to refuse mutations rather than apply them
+///   silently.
+fn resolve_confirmer() -> Option<crate::tools::Confirmer> {
+    let Ok(value) = env::var("MINIPAW_CONFIRM_WRITES") else {
+        return None;
+    };
+    let on = matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    );
+    if !on {
+        return None;
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        Some(std::sync::Arc::new(confirm_via_stdin))
+    } else {
+        eprintln!(
+            "warning: MINIPAW_CONFIRM_WRITES=1 but stdin is not a TTY — all writes will be denied"
+        );
+        Some(std::sync::Arc::new(deny_all_confirmer))
+    }
+}
+
+fn confirm_via_stdin(req: &crate::tools::ConfirmRequest<'_>) -> crate::tools::ConfirmDecision {
+    use crate::tools::ConfirmDecision;
+    println!("\n--- confirm {} ---", req.kind);
+    print!("{}", req.diff);
+    print!("apply? [y/N]: ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_ok() {
+        let trimmed = answer.trim();
+        if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+            return ConfirmDecision::Allow;
+        }
+    }
+    ConfirmDecision::Deny
+}
+
+fn deny_all_confirmer(_req: &crate::tools::ConfirmRequest<'_>) -> crate::tools::ConfirmDecision {
+    crate::tools::ConfirmDecision::Deny
 }
 
 struct App {
@@ -56,7 +142,13 @@ enum UninstallMode {
 
 impl App {
     fn new(config: AgentConfig) -> Self {
-        let skills = SkillRegistry::load(&config.workspace.join("skills"));
+        let skills_dir = config.workspace.join("skills");
+        if let Err(err) = SkillRegistry::install_defaults(&skills_dir) {
+            eprintln!(
+                "skills install failed (continuing with whatever is on disk): {err}"
+            );
+        }
+        let skills = SkillRegistry::load(&skills_dir);
         if !skills.is_empty() {
             println!(
                 "skills loaded: {}",
@@ -80,12 +172,14 @@ impl App {
 
         let policy = ToolPolicy {
             workspace: config.workspace.clone(),
+            project_root: config.project_root.clone(),
             max_file_bytes: config.max_file_bytes,
             max_output_bytes: config.max_tool_output_bytes,
             timeout: config.tool_timeout,
             allow_exec,
             allowed_exec: config.allowed_exec.clone(),
             skill_exec,
+            confirmer: resolve_confirmer(),
         };
 
         let tools = ToolRunner::new(policy.clone());
@@ -124,6 +218,14 @@ impl App {
         core.register(Box::new(ExecAgent::new(policy)));
         if let Some(ref token) = config.telegram_token {
             core.register(Box::new(TelegramAgent::new(token.clone())));
+        }
+
+        if config.project_root != config.workspace {
+            println!(
+                "project_root: {} (workspace: {})",
+                config.project_root.display(),
+                config.workspace.display()
+            );
         }
 
         println!(

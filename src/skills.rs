@@ -14,7 +14,38 @@ pub struct SkillRegistry {
     skills: Vec<Skill>,
 }
 
+/// Coding skills bundled with the binary. Auto-installed to the workspace
+/// skills directory on first run so a fresh checkout can immediately resolve
+/// "run the tests" or "show me the diff" through the skill upgrade path.
+const BUNDLED_SKILLS: &[(&str, &str)] = &[
+    ("cargo-check.md", include_str!("../skills/cargo-check.md")),
+    ("cargo-test.md", include_str!("../skills/cargo-test.md")),
+    ("cargo-fmt.md", include_str!("../skills/cargo-fmt.md")),
+    ("cargo-clippy.md", include_str!("../skills/cargo-clippy.md")),
+    ("git-status.md", include_str!("../skills/git-status.md")),
+    ("git-diff.md", include_str!("../skills/git-diff.md")),
+];
+
 impl SkillRegistry {
+    /// Materialize bundled skills into `dir` only when no skill files exist
+    /// yet — this preserves user customizations and deletions. The semantics
+    /// match `install.sh`'s `cp -R skills/. ...` for fresh installs while
+    /// avoiding "I deleted this on purpose and it came back" surprises on
+    /// repeat launches.
+    pub fn install_defaults(dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let already_seeded = fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"));
+        if already_seeded {
+            return Ok(());
+        }
+        for (name, content) in BUNDLED_SKILLS {
+            fs::write(dir.join(name), content)?;
+        }
+        Ok(())
+    }
+
     pub fn load(dir: &Path) -> Self {
         let Ok(entries) = fs::read_dir(dir) else {
             return Self::default();
@@ -154,6 +185,98 @@ fn parse_frontmatter(text: &str) -> BTreeMap<&str, &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_defaults_seeds_fresh_dir_with_bundled_skills() {
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-skills-fresh-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        SkillRegistry::install_defaults(&dir).unwrap();
+        let registry = SkillRegistry::load(&dir);
+
+        let names: Vec<&str> = registry.skills.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"cargo-check"));
+        assert!(names.contains(&"cargo-test"));
+        assert!(names.contains(&"cargo-fmt"));
+        assert!(names.contains(&"cargo-clippy"));
+        assert!(names.contains(&"git-status"));
+        assert!(names.contains(&"git-diff"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_defaults_does_not_clobber_existing_user_skills() {
+        // If the user has ANY skill on disk, install_defaults must be a
+        // no-op — we don't want to silently re-add a skill the user
+        // deleted on purpose.
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-skills-user-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("my-thing.md"),
+            "---\nname: my-thing\ndescription: ok\nexec: true\n---\n",
+        )
+        .unwrap();
+
+        SkillRegistry::install_defaults(&dir).unwrap();
+        // None of the bundled files should have been written.
+        assert!(!dir.join("cargo-check.md").exists());
+        assert!(dir.join("my-thing.md").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_defaults_is_idempotent_on_second_run() {
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-skills-idem-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        SkillRegistry::install_defaults(&dir).unwrap();
+        let mtime1 = fs::metadata(dir.join("cargo-test.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Sleep a tick so mtime would change if the file got rewritten.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        SkillRegistry::install_defaults(&dir).unwrap();
+        let mtime2 = fs::metadata(dir.join("cargo-test.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(mtime1, mtime2, "second install_defaults rewrote the file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_cargo_test_skill_matches_natural_test_request() {
+        // Sanity check that the descriptions we shipped actually trip the
+        // skill-matcher for plausible user phrasings. Catches regressions
+        // where someone trims a description and removes the keyword the
+        // term matcher relied on.
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-skills-match-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        SkillRegistry::install_defaults(&dir).unwrap();
+        let registry = SkillRegistry::load(&dir);
+
+        let matched = registry.match_for_input("run the tests please");
+        assert_eq!(matched.map(|s| s.name.as_str()), Some("cargo-test"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_skill_with_exec() {
