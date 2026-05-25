@@ -181,21 +181,30 @@ impl MiniCore {
 
         let (prior_task_id, context) = self.assemble_context(&msg);
 
-        // Classification always runs through the primary so the advisor is not
-        // billed for the routing decision itself.
-        let class = classify_message(&context, self.llm.as_mut());
-
-        // Skill-override: if a registered executable skill matches the input
-        // and the classifier chose miniwhat (no tool access), upgrade to minihow
-        // so the EXEC/DONE loop can invoke it. This compensates for small models
-        // that conflate "query a fact" with "run a tool to get a live value".
-        let class = if class == MessageClass::MiniWhat
-            && self.skills.match_for_input(&msg.text).is_some()
-        {
-            println!("classify class=minihow (skill-override)");
+        // In Coding mode skip classification entirely: every request is a
+        // code-edit instruction routed straight to advisor. This saves the
+        // primary-side classification call and avoids any chance of the
+        // request being downgraded to miniwhat/miniwhy.
+        let class = if self.advisor_mode == AdvisorMode::Coding {
+            println!("classify skipped (coding mode) class=minihow");
             MessageClass::MiniHow
         } else {
-            class
+            // Classification always runs through the primary so the advisor
+            // is not billed for the routing decision itself.
+            let class = classify_message(&context, self.llm.as_mut());
+            // Skill-override: if a registered executable skill matches the
+            // input and the classifier chose miniwhat (no tool access),
+            // upgrade to minihow so the EXEC/DONE loop can invoke it. This
+            // compensates for small models that conflate "query a fact" with
+            // "run a tool to get a live value".
+            if class == MessageClass::MiniWhat
+                && self.skills.match_for_input(&msg.text).is_some()
+            {
+                println!("classify class=minihow (skill-override)");
+                MessageClass::MiniHow
+            } else {
+                class
+            }
         };
 
         let task_id = if let Some(tid) = prior_task_id {
@@ -222,13 +231,26 @@ impl MiniCore {
 
         let shadow_planned = self.should_shadow(executor);
 
+        // In Coding mode default the subclass to "coding" so the prompt
+        // overlay is applied automatically. An explicit msg.subclass still
+        // wins — if the operator later wants subclasses like "coding-test"
+        // or "coding-docs" they can pass them through and the overlay
+        // mechanism does the right thing.
+        let subclass = msg.subclass.clone().or_else(|| {
+            if self.advisor_mode == AdvisorMode::Coding {
+                Some("coding".to_owned())
+            } else {
+                None
+            }
+        });
+
         let trace = self.run_with_executor(
             task_id,
             &msg.text,
             &context,
             class,
             executor,
-            msg.subclass.as_deref(),
+            subclass.as_deref(),
         );
 
         if shadow_planned {
@@ -258,6 +280,9 @@ impl MiniCore {
         match self.advisor_mode {
             // In training the advisor is the trusted teacher; primary is shadowed.
             AdvisorMode::Training => AgentChoice::Advisor,
+            // Coding mode always uses advisor; the operator opted into this
+            // mode explicitly to drive a self-improvement session.
+            AdvisorMode::Coding => AgentChoice::Advisor,
             AdvisorMode::Trial | AdvisorMode::Work => self
                 .routing
                 .get(&class)
@@ -273,7 +298,8 @@ impl MiniCore {
         match self.advisor_mode {
             AdvisorMode::Training | AdvisorMode::Trial => true,
             // Work mode: route deterministically, do not shadow.
-            AdvisorMode::Work => {
+            // Coding mode: human-driven; no shadow, no auto-tuning.
+            AdvisorMode::Work | AdvisorMode::Coding => {
                 let _ = executor;
                 false
             }
@@ -473,6 +499,11 @@ impl MiniCore {
                 Err(err) => eprintln!("advisor adjust proposal failed: {err}"),
             },
             AdvisorMode::Work => {}
+            // Coding mode is human-driven; we never auto-mutate prompts
+            // during an active coding session. (run_adjustment is also
+            // never called in Coding mode because should_shadow → false,
+            // but the arm is here for exhaustiveness.)
+            AdvisorMode::Coding => {}
         }
     }
 
@@ -1060,6 +1091,85 @@ fn detect_os_info() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::OfflineLlm;
+    use crate::memory::InMemoryStore;
+    use crate::prompts::PromptStore;
+    use crate::skills::SkillRegistry;
+    use crate::tools::{ToolPolicy, ToolRunner};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    fn minicore_with_advisor(mode: AdvisorMode) -> MiniCore {
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-minicore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let prompts = PromptStore::install(&dir).unwrap();
+        let tools = ToolRunner::new(ToolPolicy {
+            workspace: dir.clone(),
+            project_root: dir,
+            max_file_bytes: 1024,
+            max_output_bytes: 1024,
+            timeout: Duration::from_secs(1),
+            allow_exec: false,
+            allowed_exec: BTreeSet::new(),
+            skill_exec: BTreeSet::new(),
+            confirmer: None,
+        });
+        let mut core = MiniCore::new(
+            Box::new(InMemoryStore::new(8)),
+            Box::new(OfflineLlm),
+            tools,
+            SkillRegistry::default(),
+            prompts,
+        );
+        core.set_advisor(
+            Box::new(OfflineLlm),
+            mode,
+            std::collections::BTreeMap::new(),
+        );
+        core
+    }
+
+    #[test]
+    fn coding_mode_routes_to_advisor_regardless_of_class_routing() {
+        let core = minicore_with_advisor(AdvisorMode::Coding);
+        // Routing table is empty; in Trial/Work that would fall back to
+        // Primary. In Coding it must still resolve to Advisor.
+        assert_eq!(core.choose_executor(MessageClass::MiniHow), AgentChoice::Advisor);
+        assert_eq!(core.choose_executor(MessageClass::MiniWhy), AgentChoice::Advisor);
+        assert_eq!(core.choose_executor(MessageClass::MiniWhat), AgentChoice::Advisor);
+    }
+
+    #[test]
+    fn coding_mode_does_not_shadow() {
+        let core = minicore_with_advisor(AdvisorMode::Coding);
+        assert!(!core.should_shadow(AgentChoice::Advisor));
+        assert!(!core.should_shadow(AgentChoice::Primary));
+    }
+
+    #[test]
+    fn training_mode_still_shadows_after_coding_variant_added() {
+        // Regression: when adding the Coding variant, the shadow match
+        // could easily fall through to a wrong arm if the patterns
+        // weren't updated correctly.
+        let core = minicore_with_advisor(AdvisorMode::Training);
+        assert!(core.should_shadow(AgentChoice::Advisor));
+        assert!(core.should_shadow(AgentChoice::Primary));
+    }
+
+    #[test]
+    fn advisor_mode_parse_accepts_coding() {
+        assert_eq!(AdvisorMode::parse("coding"), Some(AdvisorMode::Coding));
+        assert_eq!(AdvisorMode::parse("code"), Some(AdvisorMode::Coding));
+        assert_eq!(AdvisorMode::parse("Coding"), Some(AdvisorMode::Coding));
+        assert_eq!(AdvisorMode::parse("trial"), Some(AdvisorMode::Trial));
+        assert_eq!(AdvisorMode::parse("unknown"), None);
+    }
 
     #[test]
     fn collect_directives_accumulates_through_heredoc_body() {

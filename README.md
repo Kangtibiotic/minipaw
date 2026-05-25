@@ -115,11 +115,21 @@ Each incoming message is classified into one of three intent classes —
 routed to the primary or advisor according to the configured
 `AdvisorMode`:
 
-| Mode      | Routing                                       | Shadow behavior                |
-|-----------|-----------------------------------------------|--------------------------------|
-| Training  | Advisor answers every request                 | Primary shadow-evaluates       |
-| Trial     | Per-class routing (operator-configurable)     | Unrouted tier shadow-evaluates |
-| Work      | Per-class routing                             | No shadow                      |
+| Mode      | Routing                                       | Shadow behavior                | Auto rule append |
+|-----------|-----------------------------------------------|--------------------------------|------------------|
+| Training  | Advisor answers every request                 | Primary shadow-evaluates       | Yes              |
+| Trial     | Per-class routing (operator-configurable)     | Unrouted tier shadow-evaluates | Yes (as proposal)|
+| Work      | Per-class routing                             | No shadow                      | No               |
+| Coding    | Advisor only; classification skipped          | No shadow                      | No               |
+
+**Coding mode** is the human-driven self-improvement loop. The operator
+asks minipaw to read and modify minipaw's own Rust source; every request
+is treated as a `minihow` action and routed directly to advisor. The
+primary-side classification call is skipped (the operator already knows
+this is coding work), shadow is off, and prompt mutations are disabled —
+the operator, not the divergence loop, is the source of truth during a
+coding session. The `coding` subclass overlay is applied automatically
+unless the operator passes an explicit `--subclass`.
 
 In Training and Trial modes the unrouted tier runs the same task in
 parallel. When the two outputs diverge beyond a similarity threshold, the

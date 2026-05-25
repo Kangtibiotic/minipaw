@@ -99,11 +99,18 @@ BODY
 `miniwhy`（推理 / 解释）、`miniwhat`（静态事实查询）——再按 `AdvisorMode`
 路由到 primary 或 advisor：
 
-| Mode      | 路由                                  | Shadow 行为                |
-|-----------|---------------------------------------|----------------------------|
-| Training  | advisor 应答全部                      | primary 作为 shadow 跑     |
-| Trial     | 按 class 路由（操作员可配）            | 未被路由的那一侧作为 shadow 跑 |
-| Work      | 按 class 路由                          | 不跑 shadow                 |
+| Mode      | 路由                                  | Shadow 行为                    | 自动规则追加 |
+|-----------|---------------------------------------|--------------------------------|--------------|
+| Training  | advisor 应答全部                      | primary 作为 shadow 跑          | 是           |
+| Trial     | 按 class 路由（操作员可配）            | 未被路由的那一侧作为 shadow 跑   | 是（作为 proposal）|
+| Work      | 按 class 路由                          | 不跑 shadow                     | 否           |
+| Coding    | 只走 advisor；跳过分类                 | 不跑 shadow                     | 否           |
+
+**Coding 模式**是人类驱动的自我改进闭环。操作员让 minipaw 读、改 minipaw
+自身的 Rust 源码；每条请求都直接当作 `minihow` 动作路由到 advisor。primary
+端的分类调用被跳过（操作员已经知道这是编程工作），不跑 shadow，关闭提示自动
+变更——一个 coding session 期间，操作员才是事实标准，而非分歧闭环。除非操作
+员显式传 `--subclass`，否则自动应用 `coding` subclass overlay。
 
 Training 和 Trial 模式下，未被路由的那一侧并行执行同一任务。两侧输出相似度低
 于阈值时触发 `adjust-meta` 流程：把当前任务和两侧输出送给 advisor，让它输出

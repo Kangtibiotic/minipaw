@@ -87,6 +87,11 @@ pub enum AdvisorMode {
     Trial,
     /// Route per message class; do not shadow.
     Work,
+    /// Human-driven self-improvement coding session: skip classification,
+    /// route every request straight to advisor with the `coding` subclass
+    /// overlay, no shadow, no prompt adjustments. The operator is the
+    /// driver; minipaw is the editor.
+    Coding,
 }
 
 impl fmt::Display for AdvisorMode {
@@ -95,6 +100,7 @@ impl fmt::Display for AdvisorMode {
             Self::Training => f.write_str("training"),
             Self::Trial => f.write_str("trial"),
             Self::Work => f.write_str("work"),
+            Self::Coding => f.write_str("coding"),
         }
     }
 }
@@ -105,6 +111,7 @@ impl AdvisorMode {
             "training" | "train" => Some(Self::Training),
             "trial" => Some(Self::Trial),
             "work" | "working" => Some(Self::Work),
+            "coding" | "code" => Some(Self::Coding),
             _ => None,
         }
     }
