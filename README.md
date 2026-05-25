@@ -2,24 +2,20 @@
 
 > 中文版：[README.zh.md](README.zh.md)
 
-`minipaw` is a high-performance, pure-Rust AI agent designed for low-power
-deployments where a frontier model is impractical to host locally. It does
-three things:
+`minipaw` is a Rust-based AI agent built around a two-tier LLM topology.
+A **primary** model handles routine traffic; an **advisor** model
+shadow-evaluates the same requests in parallel and produces divergence
+records. The agent exposes structured tool primitives for source-code
+manipulation, an IM-style admission boundary for chat-based control, and
+a divergence-driven loop that converts disagreement between tiers into
+incremental amendments to the local prompt set.
 
-- **Takes commands over IM.** Telegram is the canonical channel; any
-  text-in/text-out IM transport maps to the same admission boundary.
-- **Modifies code.** Read, edit, write, search, build, and verify a Rust
-  project (typically minipaw's own source) via a small set of structured
-  tool primitives — no shell tricks required.
-- **Self-evolves.** A small local LLM (the **primary**) handles routine
-  traffic; a larger remote LLM (the **advisor**) shadow-answers in
-  parallel, and divergences get distilled into rules appended to the
-  primary's prompt set. The small model gets better at the user's actual
-  tasks over time, with no fine-tuning.
-
-The runtime is std-only Rust by default. No async runtime, no GC, no
-general-purpose JSON library — the agent layer adds near-zero overhead, so
-whatever CPU and token budget the hardware allows goes to the model.
+Tier assignment is independent of model class. Either tier may be a
+locally hosted small model, an inexpensive remote model (e.g.
+`deepseek-v4-flash`), or a frontier-class remote model (e.g.
+`deepseek-v4-pro`, GPT-5, Claude Opus). The agent's value — deterministic
+primitives, bounded resource use, auditable prompt evolution — is
+preserved across tier choices.
 
 ## Quick start
 
@@ -30,7 +26,7 @@ minipaw config check
 minipaw task new "what is 2 + 2?"
 ```
 
-To use minipaw on its own source tree (the self-improvement loop):
+To operate on a Rust source tree (the self-improvement scenario):
 
 ```sh
 cd ~/git/sea/minipaw
@@ -38,9 +34,14 @@ minipaw run                 # CWD has Cargo.toml → project_root auto-detected
 minipaw task new --subclass coding "run the tests"
 ```
 
-## What minipaw does
+## Capabilities
 
-### 1. IM commanding
+### IM-based control plane
+
+minipaw treats Telegram (and analogous IM transports) as first-class
+client surfaces, not afterthoughts. A paired chat ID — registered through
+the host shell — becomes a session identity; subsequent text-in/text-out
+exchanges flow through the same gateway as CLI input.
 
 ```sh
 minipaw config telegram set --token '...' --chats '111111,222222'
@@ -48,147 +49,166 @@ minipaw config telegram pair 333333
 minipaw telegram run
 ```
 
-The Telegram channel only accepts paired chat IDs; pairing requires shell
-access to the host. Tokens are masked when displayed. Other IM channels
-plug into the same gateway abstraction — implement an `AgentHandler` and
-register it next to `ExecAgent` / `TelegramAgent`.
+Pairing requires shell access to the host, so a leaked bot token cannot
+unilaterally enroll new operators. Tokens are masked in `config telegram
+show` output. Additional IM transports plug in by implementing the
+`AgentHandler` trait and registering at startup alongside `ExecAgent` and
+`TelegramAgent`.
 
-For end-to-end testing without a real Telegram bot, `gateway simulate`
-reads channel events from stdin:
+For testing without a live bot, `gateway simulate` reads channel events
+from stdin:
 
 ```text
 telegram <chat-id> <message>
 agent <session-key> <message>
-/quit
 ```
 
-### 2. AI-assisted programming
+### Source-code modification primitives
 
-Pointed at a Rust project (`--project <path>` or auto-detected when CWD
-contains `Cargo.toml`), minipaw can read, modify, and verify code through
-a fixed set of structured primitives:
+When pointed at a project (`--project <path>`, `MINIPAW_PROJECT`, or
+implicit when CWD contains `Cargo.toml`), minipaw exposes a fixed set of
+structured primitives. Each is dispatched through the EXEC/DONE loop and
+is documented in the `coding` subclass overlay so the LLM has a single
+authoritative reference.
 
 ```text
-EXEC: cat <path> --lines A:B    # paged read with [lines A:B of N] header
-EXEC: grep <pattern> [<path>]   # literal substring search, tree-walking
-EXEC: find <glob> [<path>]      # filename match with * and ?
-EXEC: edit <path> [--all]       # exact-string atomic edit
+EXEC: cat <path> --lines A:B    paged read; output prefixed [lines A:B of N]
+EXEC: grep <pattern> [<path>]   literal-substring search; tree-walking; skips .git/, target/, etc.
+EXEC: find <glob> [<path>]      filename match; supports * and ?
+EXEC: edit <path> [--all]       exact-string atomic replacement
 <<<OLD
-exact text being replaced
+exact existing text
 OLD
 <<<NEW
-replacement
+replacement text
 NEW
-EXEC: write <path> [--force]    # create new file (refuses to clobber)
+EXEC: write <path> [--force]    create new file; refuses to clobber by default
 <<<BODY
 file body
 BODY
 ```
 
-Six bundled skills cover the typical Rust workflow:
-`cargo-check`, `cargo-test`, `cargo-fmt`, `cargo-clippy --no-deps`,
-`git-status -s`, `git --no-pager diff`. They auto-install to
-`<workspace>/skills/` on first run. Term-overlap matching means
-`"run the tests"` resolves to `cargo test` without explicit invocation.
+`edit` requires the `OLD` block to match exactly once (or `--all` to
+match every occurrence); zero or non-unique matches return a structured
+error rather than producing surprising results. `write` refuses to
+overwrite an existing path unless `--force` is set; the principal use is
+new-file creation. Both go through tempfile + rename in the destination
+directory for atomicity.
 
-A `coding` subclass overlay (`prompts/minihow.coding.md`) layers extra
-rules onto the base minihow prompt when a task is tagged
-`--subclass coding`: always read before editing, prefer structured
-primitives over shell, run verification before `DONE:`, never `DONE:` on
-a broken build.
+Six bundled skills cover the standard Rust workflow and auto-install on
+first launch: `cargo-check`, `cargo-test`, `cargo-fmt`, `cargo-clippy
+--no-deps`, `git-status -s`, `git --no-pager diff`. Term-overlap matching
+in the classifier resolves natural-language requests such as
+`"run the tests"` directly to `cargo test` without explicit invocation
+syntax.
 
-Optional safety: set `MINIPAW_CONFIRM_WRITES=1` to require operator
-approval (with a unified diff displayed) before any `edit`/`write`
-applies. Non-interactive stdin denies by default — refusing is safer
-than applying silently when no one can confirm.
+When `MINIPAW_CONFIRM_WRITES=1` is set and stdin is a terminal, every
+`edit`/`write` displays a unified-diff preview and waits for `[y/N]`
+before applying. Non-interactive stdin denies by default; this is the
+safer behavior when no operator can respond.
 
-### 3. Self-evolution
+### Divergence-driven prompt evolution
 
-minipaw classifies every incoming message into one of three intents
-(`minihow` for actions, `miniwhy` for reasoning, `miniwhat` for static
-facts), then routes to primary or advisor based on the configured
+Each incoming message is classified into one of three intent classes —
+`minihow` (action / computation / live system state), `miniwhy`
+(reasoning / explanation), `miniwhat` (static fact retrieval) — and
+routed to the primary or advisor according to the configured
 `AdvisorMode`:
 
-| Mode      | Routing                                            | Shadow            |
-|-----------|----------------------------------------------------|-------------------|
-| Training  | Advisor answers everything                         | Primary shadows   |
-| Trial     | Per-class routing (configurable)                   | Unrouted side shadows |
-| Work      | Per-class routing                                  | No shadow         |
+| Mode      | Routing                                       | Shadow behavior                |
+|-----------|-----------------------------------------------|--------------------------------|
+| Training  | Advisor answers every request                 | Primary shadow-evaluates       |
+| Trial     | Per-class routing (operator-configurable)     | Unrouted tier shadow-evaluates |
+| Work      | Per-class routing                             | No shadow                      |
 
-In Training/Trial modes the shadow runs in parallel; outputs are compared,
-and a non-zero divergence triggers `adjust-meta` — the advisor proposes
-a single directive (typically `RULE_APPEND`) that gets appended to the
-relevant class's prompt file. Capped at 24 rules per class so an
-overzealous advisor can't bloat the system prompt indefinitely.
+In Training and Trial modes the unrouted tier runs the same task in
+parallel. When the two outputs diverge beyond a similarity threshold, the
+advisor is invoked with the `adjust-meta` template and asked to produce a
+single directive — typically `RULE_APPEND` — that would have brought
+primary's answer in line with advisor's. The directive, if approved by
+the parser, appends a numbered rule to the relevant class prompt
+(`prompts/<class>.md` or its subclass overlay). A per-class cap of 24
+rules prevents unbounded prompt growth.
 
-The loop is bounded, deterministic, and inspectable. Generated proposals
-land at `<workspace>/proposals/<timestamp>-rule-append-<task>.md` for
-audit; the prompt files themselves are plain markdown the operator can
-edit at any time.
+The loop is bounded, inspectable, and reversible:
 
-## Why minipaw
+- Generated proposals are persisted at
+  `<workspace>/proposals/<timestamp>-rule-append-<task>.md` for audit.
+- Prompt files are plain markdown; operator edits override learned rules
+  at any time.
+- Similarity comparison is deterministic (no LLM-as-judge); divergence
+  records are stored as structured data.
 
-### High performance
+## Engineering properties
 
-- Release profile: `lto = "fat"`, `opt-level = "z"`, `panic = "abort"`,
-  symbols stripped, single codegen unit.
-- No async runtime; tool dispatch is synchronous. Predictable latency,
-  no thread-scheduler tax.
-- Bounded history (`VecDeque`), capped file reads (256 KB default,
-  configurable), capped tool output. Memory use stays inside the
-  configured bounds regardless of task length.
-- Progressive memory disclosure: the orchestrator doesn't dump full
-  history into the prompt — it loads a compact scored index first, then
-  details only for the top-scoring entries, capped by byte budget.
-- TLS via `rustls + ring`; no OpenSSL link surface.
+### Low runtime overhead
 
-### Low power
+The runtime is std-only Rust by default, single-threaded, no async
+executor. Tool dispatch is synchronous; the EXEC/DONE loop runs in the
+calling thread. There is no resident server process — `gateway run` is
+a foreground loop that exits cleanly.
 
-- Std-only default build. Optional features (`sqlite`, `telegram`,
-  `llm-http`, `tools-exec`, `compact-memory`) opt in to native deps only
-  when a target device needs them.
-- No daemon, no resident server. `gateway run` is a foreground loop
-  that exits cleanly; integrate it with the host's process manager as
-  you see fit.
-- File reads/writes use atomic tempfile + rename — recoverable from a
-  mid-operation power loss without leaving half-written state.
+Release builds use `lto = "fat"`, `opt-level = "z"`, `panic = "abort"`,
+single codegen unit, and stripped symbols, targeting compact binaries
+suitable for resource-constrained hosts. TLS is provided by `rustls +
+ring` with no OpenSSL link surface.
 
-### Token-thrifty
+The agent layer itself contributes negligible CPU and RAM overhead;
+inference runs either on a separate accelerator (for local models) or
+out-of-process via HTTP (for remote models). The runtime's role is to
+keep the host's resources available for user workloads, not to compete
+with inference for them.
 
-- Skill upgrade short-circuits the LLM: a `miniwhat` ("what's the current
-  time?") that matches a registered executable skill upgrades to
-  `minihow` and resolves to a deterministic command — zero LLM calls
-  beyond classification.
-- EXEC/DONE step cap (`MINIPAW_MAX_SESSION_STEPS`) bounds the worst case
-  per task.
-- Paged reads (`cat <path> --lines A:B`) avoid sending whole files when
-  a slice will do.
-- Loop detection: identical EXEC commands are suppressed; the LLM gets
-  the cached result with a "loop suppressed" marker so it must re-plan
-  instead of spinning.
+### Bounded resource use
 
-### Small-model-friendly
+- History is held in a fixed-capacity `VecDeque`.
+- File reads default to a 256 KB cap (`MINIPAW_MAX_FILE_BYTES`),
+  configurable downward for stricter targets.
+- Tool output is byte-capped with explicit truncation markers.
+- EXEC/DONE sessions are step-bounded (`MINIPAW_MAX_SESSION_STEPS`),
+  protecting against runaway loops.
+- Memory access follows progressive disclosure: a compact scored index
+  is loaded first, with details fetched only for the highest-scoring
+  entries within a byte budget. The full transcript is never replayed
+  into the prompt.
 
-- Structured primitives over prompt-engineering. A small primary that
-  follows the overlay can edit, search, and verify code reliably; we
-  saw repeatedly during development that a large advisor without these
-  primitives falls back to shell idioms (`sed -i`, `grep -E '\\s'`) and
-  occasionally gets the wrong answer where the small primary with the
-  structured tool gets the right one.
-- Per-class prompt overlays. `<workspace>/prompts/<class>.<subclass>.md`
-  layers context-specific rules on top of the base prompt without
-  retraining anything.
-- Operator-facing rule append. The auto-tuning loop produces small,
-  human-readable changes to plain markdown files. Anyone can read, edit,
-  or roll back the rules the agent has learned.
+### Inference-economical design
+
+- Skill upgrade short-circuits the LLM: `miniwhat` requests matching a
+  registered executable skill are upgraded to `minihow` and resolved
+  through a deterministic command, requiring only the initial
+  classification call.
+- Paged reads (`cat <path> --lines A:B`) avoid sending full files as
+  context when a slice suffices.
+- Loop suppression: identical successive EXEC commands return a cached
+  result with a marker, forcing the model to re-plan rather than spin.
+- Tier-asymmetric routing: deterministic intent classes can be pinned
+  to the cheaper tier; complex reasoning routed to advisor on demand.
+
+### Deterministic, auditable behavior
+
+- File edits use exact-string match with explicit occurrence counts.
+  Fuzzy or model-driven editing is not part of the surface.
+- Atomic tempfile + rename for every write; a half-applied state is not
+  reachable.
+- Tool errors are structured strings the LLM consumes through the same
+  EXEC channel as success output. There is no separate exception
+  pathway to model around.
+- Learned rules are plain markdown files. The operator can read, edit,
+  reorder, or remove them at any time without recompiling.
 
 ## Configuration
 
-The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE`
-or `MINIPAW_HOME`). It holds the binary, `minipaw.json`, prompts, skills,
-and memory. The **target project** (where file ops and exec land) is a
-separate concept — resolved from `--project <path>` → `MINIPAW_PROJECT`
-env → CWD if `Cargo.toml` present → workspace fallback.
+The **runtime workspace** is `~/.minipaw/` (override with
+`MINIPAW_WORKSPACE` or `MINIPAW_HOME`). It holds the binary,
+`minipaw.json`, prompts, skills, and memory. The **target project** —
+the directory where file operations and `exec.run` resolve relative
+paths — is a separate concept, resolved in this order:
+
+1. `--project <path>` CLI flag
+2. `MINIPAW_PROJECT` environment variable
+3. Current working directory, if it contains `Cargo.toml`
+4. Falls back to the runtime workspace
 
 `~/.minipaw/minipaw.json`:
 
@@ -196,14 +216,15 @@ env → CWD if `Cargo.toml` present → workspace fallback.
 {
   "agents": {
     "primary": {
-      "provider": "llamacpp",
-      "url": "http://localhost:8080/v1",
-      "model": "qwen9b"
+      "provider": "deepseek",
+      "url": "https://api.deepseek.com/v1",
+      "model": "deepseek-v4-flash",
+      "api_key": "sk-REPLACE_ME"
     },
     "advisor": {
       "provider": "deepseek",
       "url": "https://api.deepseek.com/v1",
-      "model": "deepseek-chat",
+      "model": "deepseek-v4-pro",
       "api_key": "sk-REPLACE_ME"
     }
   }
@@ -211,7 +232,7 @@ env → CWD if `Cargo.toml` present → workspace fallback.
 ```
 
 Supported providers: `llamacpp` (any OpenAI-compatible local server),
-`deepseek`, and offline.
+`deepseek`, and `offline` (a deterministic mock for tests).
 
 ### Environment variables
 
@@ -219,11 +240,11 @@ Supported providers: `llamacpp` (any OpenAI-compatible local server),
 |--------------------------------|------------------------------------------------------|
 | `MINIPAW_HOME`                 | Install root (default `$HOME/.minipaw`)              |
 | `MINIPAW_WORKSPACE`            | Prompts/skills/state root (default = `MINIPAW_HOME`) |
-| `MINIPAW_PROJECT`              | Target project for file ops + exec                   |
+| `MINIPAW_PROJECT`              | Target project for file operations and exec          |
 | `MINIPAW_SQLITE_PATH`          | SQLite memory file                                   |
-| `MINIPAW_MAX_FILE_BYTES`       | Max bytes per file read/edit/write (default 256 KB)  |
-| `MINIPAW_MAX_SESSION_STEPS`    | Cap EXEC/DONE loop length                            |
-| `MINIPAW_CONFIRM_WRITES`       | `1` to require operator y/N on edit/write            |
+| `MINIPAW_MAX_FILE_BYTES`       | Per-file byte cap (default 256 KB)                   |
+| `MINIPAW_MAX_SESSION_STEPS`    | EXEC/DONE step cap                                   |
+| `MINIPAW_CONFIRM_WRITES`       | `1` to require y/N approval on edit/write            |
 | `MINIPAW_ALLOW_EXEC`           | Master switch for `exec.run`                         |
 | `MINIPAW_EXEC_ALLOWLIST`       | Comma list of permitted command names                |
 | `MINIPAW_TELEGRAM_TOKEN`       | Bot token (overrides config)                         |
@@ -242,7 +263,7 @@ tools-exec = []       # exec.run tool
 compact-memory = []   # lightweight fallback memory
 ```
 
-The `sqlite` feature needs `libsqlite3-dev` at build time.
+The `sqlite` feature requires `libsqlite3-dev` at build time.
 
 ## CLI reference
 
