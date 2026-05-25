@@ -252,12 +252,11 @@ pub fn write_primary_config(
 ) -> std::io::Result<()> {
     let mut file_config = read_file_config(workspace);
     let thinking = file_config.primary_agent.as_ref().map(|c| c.thinking).unwrap_or(false);
-    let api_key = file_config.primary_agent.as_ref().and_then(|c| c.api_key.clone());
     file_config.primary_agent = Some(LlmConfig {
         provider: provider.to_owned(),
         url: url.to_owned(),
         model: model.to_owned(),
-        api_key: api_key.filter(|k| !k.is_empty()),
+        api_key: api_key.filter(|k| !k.is_empty()).map(str::to_owned),
         thinking,
     });
 
@@ -694,6 +693,53 @@ mod tests {
             Some(v) => unsafe { env::set_var("MINIPAW_PROJECT", v) },
             None => {}
         }
+    }
+
+    #[test]
+    fn write_primary_config_honors_explicit_api_key() {
+        // Regression: a previous version shadowed the `api_key` parameter
+        // with the value already on disk, silently discarding any new key
+        // the operator passed in via `config set --api-key ...` or the
+        // onboarding flow.
+        let dir = std::env::temp_dir().join(format!(
+            "minipaw-cfgwrite-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Seed an existing config with an old key, then overwrite with a new one.
+        fs::write(
+            dir.join("minipaw.json"),
+            r#"{"agents":{"primary":{"provider":"deepseek","url":"https://api.deepseek.com/v1","model":"deepseek-chat","api_key":"sk-OLD"}}}"#,
+        ).unwrap();
+
+        super::write_primary_config(
+            &dir,
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            Some("sk-NEW"),
+        )
+        .unwrap();
+
+        let after = fs::read_to_string(dir.join("minipaw.json")).unwrap();
+        assert!(after.contains("sk-NEW"), "new key not persisted: {after}");
+        assert!(!after.contains("sk-OLD"), "old key not replaced: {after}");
+
+        // And: passing None clears the key (the CLI maps --api-key "" to None).
+        super::write_primary_config(
+            &dir,
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            None,
+        )
+        .unwrap();
+        let cleared = fs::read_to_string(dir.join("minipaw.json")).unwrap();
+        assert!(!cleared.contains("sk-NEW"), "key not cleared: {cleared}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
