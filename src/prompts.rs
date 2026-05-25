@@ -146,33 +146,6 @@ impl PromptStore {
         Ok(next)
     }
 
-    /// Read raw bytes of the subclass overlay file (or empty string if
-    /// missing). Used as the snapshot value for ReAct stage/revert.
-    pub fn snapshot_subclass(&self, class: MessageClass, subclass: &str) -> String {
-        let path = self.subclass_path(class, subclass);
-        fs::read_to_string(&path).unwrap_or_default()
-    }
-
-    /// Write the subclass overlay file (creating if needed, deleting if the
-    /// content is empty). Used to revert a staged ReAct attempt.
-    pub fn restore_subclass(
-        &self,
-        class: MessageClass,
-        subclass: &str,
-        content: &str,
-    ) -> io::Result<()> {
-        let path = self.subclass_path(class, subclass);
-        if content.is_empty() {
-            if path.exists() {
-                fs::remove_file(&path)?;
-            }
-            return Ok(());
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, content)
-    }
 }
 
 fn default_files() -> &'static [(&'static str, &'static str)] {

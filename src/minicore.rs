@@ -35,8 +35,8 @@ pub struct IncomingMessage {
     pub source: String,
     /// Optional per-task subclass override. When set, minihow loads the
     /// per-subclass overlay (e.g. `minihow.transport.md`) in addition to
-    /// the base prompt. Used by pawbench to tag each case with its category
-    /// during evaluation. At interactive runtime this is normally None
+    /// the base prompt. Used by external evaluators to tag each case with
+    /// its category. At interactive runtime this is normally None
     /// (classifier-driven subclass routing is Phase 2 work).
     pub subclass: Option<String>,
 }
@@ -141,109 +141,6 @@ impl MiniCore {
         self.skills.index_text()
     }
 
-    /// Reload the on-disk skill registry. Call after writing a new skill
-    /// file during training so subsequent primary runs see it.
-    pub fn reload_skills(&mut self) {
-        self.skills = SkillRegistry::load(&self.prompts.workspace().join("skills"));
-    }
-
-    /// Run one task in evaluation mode (no memory writes, robot_state snapshotted
-    /// so each call leaves the workspace state untouched). Used by the ReAct
-    /// trainer to score primary or advisor on a single case repeatedly.
-    /// `subclass` controls which per-subclass overlay is appended to the
-    /// minihow system prompt.
-    pub fn run_eval(
-        &mut self,
-        executor: AgentChoice,
-        task: &str,
-        subclass: Option<&str>,
-    ) -> SessionTrace {
-        let state_snap = snapshot_robot_state(self.prompts.workspace());
-        let task_id = TaskId(0);
-        let trace = match executor {
-            AgentChoice::Primary => {
-                let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
-                let t = self.run_session_with_subclass(
-                    task_id,
-                    task,
-                    task,
-                    MessageClass::MiniHow,
-                    llm.as_mut(),
-                    false,
-                    subclass,
-                );
-                self.llm = llm;
-                t
-            }
-            AgentChoice::Advisor => {
-                let Some(mut llm) = self.advisor.take() else {
-                    return self.run_eval(AgentChoice::Primary, task, subclass);
-                };
-                let t = self.run_session_with_subclass(
-                    task_id,
-                    task,
-                    task,
-                    MessageClass::MiniHow,
-                    llm.as_mut(),
-                    false,
-                    subclass,
-                );
-                self.advisor = Some(llm);
-                t
-            }
-        };
-        restore_robot_state(self.prompts.workspace(), &state_snap);
-        trace
-    }
-
-    /// Ask advisor for one directive given explicit inputs (used by ReAct
-    /// loop). `prior_attempts` is a free-form text block that the
-    /// adjust-meta template can show advisor so it varies its proposal
-    /// across attempts. Returns None if no advisor configured or response
-    /// is unparseable.
-    pub fn ask_directive(
-        &mut self,
-        case_task: &str,
-        primary_output: &str,
-        advisor_output: &str,
-        class: MessageClass,
-        subclass: &str,
-        prior_attempts: &str,
-        rubric: &str,
-    ) -> Option<AdjustmentDirective> {
-        let current_main = self.prompts.read_class(class);
-        let overlay = self
-            .prompts
-            .read_subclass(class, subclass)
-            .unwrap_or_default();
-        let current_prompt = if overlay.is_empty() {
-            current_main
-        } else {
-            format!(
-                "{}\n\n[per-subclass overlay {}]\n{}",
-                current_main, subclass, overlay
-            )
-        };
-        let available_skills = self.skills.index_text();
-        let meta = self.prompts.render_adjust_meta(&[
-            ("class", &class.to_string()),
-            ("subclass", subclass),
-            ("task", case_task),
-            ("primary_output", primary_output),
-            ("advisor_output", advisor_output),
-            ("current_prompt", &current_prompt),
-            ("available_skills", &available_skills),
-            ("prior_attempts", prior_attempts),
-            ("rubric", rubric),
-        ]);
-        let advisor = self.advisor.as_mut()?;
-        let response = advisor.chat(
-            "You are minipaw's offline coach.",
-            &[ChatMessage::user(meta)],
-        );
-        parse_directive(class, &response)
-    }
-
     pub fn register(&mut self, agent: Box<dyn AgentHandler>) {
         self.agents.push(agent);
     }
@@ -323,14 +220,7 @@ impl MiniCore {
         self.memory.append_message(task_id, "user", &msg.text);
         self.memory.update_task_status(task_id, TaskStatus::Running);
 
-        // If we will shadow, snapshot the workspace's transient state (robot_state/)
-        // so the shadow can start from the same initial state the executor saw.
         let shadow_planned = self.should_shadow(executor);
-        let initial_state = if shadow_planned {
-            Some(snapshot_robot_state(self.prompts.workspace()))
-        } else {
-            None
-        };
 
         let trace = self.run_with_executor(
             task_id,
@@ -341,13 +231,8 @@ impl MiniCore {
             msg.subclass.as_deref(),
         );
 
-        if let Some(initial) = initial_state {
-            // Capture the executor's final state, run shadow against the pre-executor state,
-            // then restore executor's state so it remains the "official" run.
-            let exec_state = snapshot_robot_state(self.prompts.workspace());
-            restore_robot_state(self.prompts.workspace(), &initial);
+        if shadow_planned {
             self.run_shadow(task_id, &msg.text, &context, class, executor, &trace.output);
-            restore_robot_state(self.prompts.workspace(), &exec_state);
         }
 
         let final_status = if trace.output.starts_with("error:") {
@@ -453,10 +338,8 @@ impl MiniCore {
             AgentChoice::Primary => AgentChoice::Advisor,
             AgentChoice::Advisor => AgentChoice::Primary,
         };
-        // Shadow now runs the full session with tool access (record_memory=false so
-        // the shadow's EXEC results don't pollute the executor's task transcript).
-        // The caller has already restored robot_state so shadow starts from the
-        // same initial state the executor saw.
+        // Shadow runs the full session with tool access; record_memory=false so the
+        // shadow's EXEC results don't pollute the executor's task transcript.
         let shadow_output = match shadow_choice {
             AgentChoice::Primary => {
                 let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
@@ -700,10 +583,10 @@ impl MiniCore {
         let mut execs: Vec<ExecRecord> = Vec::new();
         let max_steps = max_session_steps();
 
-        // Stdout label. Shadow runs use a different prefix so pawbench's
-        // `^minihow step=` regex doesn't accidentally count shadow's tool
-        // calls toward the executor's score (the executor is the only run
-        // whose transcript should drive verdicts).
+        // Stdout label. Shadow runs use a different prefix so an external
+        // evaluator's `^minihow step=` regex doesn't accidentally count
+        // shadow's tool calls toward the executor's score (the executor is
+        // the only run whose transcript should drive verdicts).
         let tag = if record_memory { "minihow" } else { "shadow" };
 
         for _ in 0..max_steps {
@@ -791,7 +674,7 @@ impl MiniCore {
                     );
                 } else {
                     // Shadow runs: omit out= to avoid substring-pollution into
-                    // pawbench's must_in_exec scan. cmd is still useful for debug.
+                    // an evaluator's must_in_exec scan. cmd is still useful for debug.
                     println!("{tag} step={steps} exec={cmd:?} ok={}", ok);
                 }
 
@@ -977,46 +860,6 @@ impl MiniCore {
         };
         println!("minicore skill-resolve from={head:?} to={result:?}");
         Some(result)
-    }
-}
-
-/// In-memory snapshot of files under `<workspace>/robot_state/`. Used to
-/// pin the executor's starting state so the shadow can rewind to it and
-/// run with tool access without contaminating the executor's transcript.
-/// Empty/None when the dir doesn't exist (typical for non-pawbench runs).
-type RobotStateSnapshot = Vec<(String, Vec<u8>)>;
-
-fn snapshot_robot_state(workspace: &std::path::Path) -> RobotStateSnapshot {
-    let state_dir = workspace.join("robot_state");
-    let Ok(entries) = std::fs::read_dir(&state_dir) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            if let (Some(name), Ok(bytes)) = (
-                path.file_name().and_then(|n| n.to_str()),
-                std::fs::read(&path),
-            ) {
-                files.push((name.to_owned(), bytes));
-            }
-        }
-    }
-    files
-}
-
-fn restore_robot_state(workspace: &std::path::Path, snapshot: &RobotStateSnapshot) {
-    let state_dir = workspace.join("robot_state");
-    if state_dir.exists() {
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-    if snapshot.is_empty() {
-        return;
-    }
-    let _ = std::fs::create_dir_all(&state_dir);
-    for (name, bytes) in snapshot {
-        let _ = std::fs::write(state_dir.join(name), bytes);
     }
 }
 
