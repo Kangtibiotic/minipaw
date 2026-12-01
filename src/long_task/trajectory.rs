@@ -65,7 +65,19 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
                 round.model_calls,
                 round.tools.len()
             )?;
-            if !note.is_empty() {
+            if selected.is_some() && round.model_calls > 0 && !round.output.is_empty() {
+                let heading = if label == "PLANNED"
+                    || serde_json::from_str::<Submission>(json_body(&round.output)).is_ok()
+                {
+                    "Model output"
+                } else {
+                    "Recorded round output"
+                };
+                writeln!(block, "│      {heading}")?;
+                for line in round.output.lines() {
+                    writeln!(block, "│        {}", terminal_text(line))?;
+                }
+            } else if !note.is_empty() {
                 let limit = if selected.is_some() { 420 } else { 116 };
                 writeln!(block, "│      {}", preview(&note, limit))?;
             }
@@ -215,12 +227,14 @@ fn summarize(
     }
 }
 
-// Tool output is data. Remove terminal control characters before displaying it.
 fn preview(text: &str, budget: usize) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cleaned: String = one_line
-        .chars()
+    clipped(&terminal_text(&one_line), budget)
+}
+
+// Model and tool outputs can contain terminal escape sequences.
+fn terminal_text(text: &str) -> String {
+    text.chars()
         .map(|ch| if ch.is_control() { '�' } else { ch })
-        .collect();
-    clipped(&cleaned, budget)
+        .collect()
 }
