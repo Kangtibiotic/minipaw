@@ -95,6 +95,7 @@ pub(crate) struct MiniHowLimits<'a> {
     pub(crate) deadline: u64,
     pub(crate) live: bool,
     pub(crate) context_limit_bytes: Option<usize>,
+    pub(crate) prior_observations: &'a str,
     pub(crate) journal: &'a mut crate::long_task::journal::Journal,
     pub(crate) submit: &'a mut dyn FnMut(&str) -> Result<(), String>,
 }
@@ -595,15 +596,26 @@ impl MiniCore {
         limits: MiniHowLimits<'_>,
     ) -> std::io::Result<PrimaryStep> {
         let system = self.primary_step_system(limits.tools, limits.kind);
+        const MIN_TOOL_HISTORY_BYTES: usize = 512;
+        let required = system.len() + context.len() + MIN_TOOL_HISTORY_BYTES;
         if let Some(limit) = limits.context_limit_bytes {
-            const MIN_TOOL_HISTORY_BYTES: usize = 512;
-            let required = system.len() + context.len() + MIN_TOOL_HISTORY_BYTES;
             if required > limit {
                 return Ok(PrimaryStep::ContextTooLarge(format!(
                     "MiniHow needs a context_limit_bytes of at least {required} to fit the system and task prompts and leave {MIN_TOOL_HISTORY_BYTES} bytes for tool history (configured: {limit})"
                 )));
             }
         }
+        let extended;
+        let context = if !limits.prior_observations.is_empty()
+            && limits.context_limit_bytes.is_none_or(|limit| {
+                required + limits.prior_observations.len() <= limit
+            })
+        {
+            extended = format!("{context}{}", limits.prior_observations);
+            &extended
+        } else {
+            context
+        };
         let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
         let outcome = self.minihow_loop(context, &system, llm.as_mut(), None, Some(limits));
         self.llm = llm;
@@ -614,13 +626,13 @@ impl MiniCore {
     /// prompt in the workspace, so rules appended there also apply here.
     fn primary_step_system(&self, tools: &ToolRunner, kind: crate::long_task::StepKind) -> String {
         use crate::long_task::StepKind;
-        match kind {
-            StepKind::How => {
+        match (kind, tools.is_read_only()) {
+            (StepKind::How | StepKind::Why, false) => {
                 let mut system = self.minihow_system(tools, None);
                 system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
                 system
             }
-            StepKind::Why => {
+            (StepKind::How | StepKind::Why, true) => {
                 let workspace = tools.policy().workspace.display().to_string();
                 let mut system = self.prompts.render(
                     MessageClass::MiniHow,
@@ -631,10 +643,10 @@ impl MiniCore {
                         ("skills", ""),
                     ],
                 );
-                system.push_str("\nFor this task, you are an analysis agent on a read-only step. Use built-in cat/read and ls/list on paths inside the task workspace or use evidence to inspect saved observations. External programs are unavailable. If a rule above asks for a script or computation, submit outcome escalate instead. Close the step as soon as the findings are known. Follow the structured DONE format in the task instructions.");
+                system.push_str("\nFor this task, you are an analysis agent on a read-only step. Use built-in cat/read and ls/list on paths inside the task workspace, evidence for saved observations, or commands explicitly declared in read_only_commands with their exact arguments. Close the step as soon as the findings are known. Follow the structured DONE format and tool scope in the task instructions.");
                 system
             }
-            StepKind::What => {
+            (StepKind::What, _) => {
                 let mut system = self
                     .prompts
                     .render(MessageClass::MiniWhat, &[("soul", SOUL), ("memory", "")]);
@@ -824,7 +836,11 @@ impl MiniCore {
                         None
                     };
                     let external = match &step {
-                        Some(PlanStepKind::Exec { program, args }) if !limits.tools.is_read_only() => {
+                        Some(PlanStepKind::Exec { program, args })
+                            if !limits.tools.is_read_only()
+                                && limits.tools.policy().allows_program(program)
+                                && !limits.tools.is_declared_read_only(program, args) =>
+                        {
                             Some(format!("{program:?} {args:?}"))
                         }
                         _ => None,

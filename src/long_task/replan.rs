@@ -17,13 +17,15 @@ pub(super) fn track(task: &mut Task, store: &TaskStore, round: &Round) -> io::Re
     if let Some(&baseline) = task.stalled_rounds.first() {
         let prior: Round = serde_json::from_reader(File::open(store.round_path(baseline))?)?;
         let unchanged = prior.action == round.action
-            && round.tools.iter().all(|tool| {
-                prior.tools.iter().any(|previous| {
-                    previous.cmd == tool.cmd
-                        && previous.ok == tool.ok
-                        && previous.result == tool.result
-                })
-            });
+            && round
+                .tools
+                .iter()
+                .filter(|tool| tool.ok && !tool.cmd.starts_with("evidence "))
+                .all(|tool| {
+                    prior.tools.iter().any(|previous| {
+                        previous.cmd == tool.cmd && previous.ok && previous.result == tool.result
+                    })
+                });
         if !unchanged {
             task.stalled_rounds.clear();
         }
@@ -58,7 +60,7 @@ pub(super) fn run(
         return Ok(());
     }
     context.push_str(&format!(
-        "\nReplace the remaining pending steps with at most {max_steps} revised steps. Retained step IDs: {keep_ids:?}.\nRepeated rounds without an accepted step or new observations:"
+        "\nReplace the remaining pending steps with at most {max_steps} revised steps. Retained step IDs: {keep_ids:?}.\nRepeated rounds without an accepted step or new successful tool observations:"
     ));
     for number in std::mem::take(&mut task.stalled_rounds) {
         let prior: Round = serde_json::from_reader(File::open(store.round_path(number))?)?;
@@ -77,7 +79,7 @@ pub(super) fn run(
             ));
         }
     }
-    const PROMPT: &str = "Revise a stalled task plan using the tool evidence. Identify which prerequisite, action, permission or input is missing based on the observations. Write the needed action and how to verify it in the new step goals. Preserve completed steps and steps with declared waits by omitting them from the replacement; dependencies can reference their existing IDs. For a restriction outside the task's control, have a step report the specific blocker rather than repeat an unchanged action. Give every step a kind: \"what\" answers from notes without tools, \"why\" inspects with read-only commands, \"how\" writes files, runs scripts or changes state. Keep each goal within 512 bytes. Return only JSON of the form {\"steps\":[{\"id\":\"short-id\",\"kind\":\"how\",\"goal\":\"action and evidence\",\"needs\":[]}]} within the supplied step limit.";
+    const PROMPT: &str = "Revise a stalled task plan using the tool evidence. Group actions by observable milestone and leave individual calls and sequence numbers to the executor. Identify which prerequisite, action, permission or input is missing. Write the needed action and how to verify it in the new step goals. Preserve completed steps and steps with declared waits by omitting them from the replacement; dependencies can reference their existing IDs. For a restriction outside the task's control, have a step report the specific blocker rather than repeat an unchanged action. Give every step a kind: \"what\" answers from notes without tools, \"why\" inspects with read-only commands, \"how\" writes files, runs scripts or changes state. Set \"read_only\":true for steps whose result only requires inspection. Keep each goal within 512 bytes. Return only JSON of the form {\"steps\":[{\"id\":\"short-id\",\"kind\":\"how\",\"goal\":\"action and evidence\",\"needs\":[]}]} within the supplied step limit.";
     round.model_calls = 1;
     match core.llm.try_chat(PROMPT, &[ChatMessage::user(context)]) {
         Ok(response) => {
@@ -105,7 +107,7 @@ pub(super) fn run(
                     task.steps.retain(|step| keep_ids.contains(&step.spec.id));
                     task.steps.extend(plan.steps.into_iter().map(Step::from));
                     task.reason =
-                        "Replaced pending steps after repeated unchanged evidence".to_owned();
+                        "Replaced pending steps after repeated rounds without new successful observations".to_owned();
                     round.plan_replaced = true;
                 }
                 Err(err) => task.reason = format!("Invalid revised plan: {err}"),

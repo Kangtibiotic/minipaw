@@ -6,7 +6,18 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{PlanStepKind, ToolResult};
+
+/// An operator-declared read-only invocation, matched against the executed argv.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadOnlyCommand {
+    pub(crate) program: String,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolPolicy {
@@ -37,6 +48,7 @@ impl ToolPolicy {
 pub struct ToolRunner {
     policy: ToolPolicy,
     read_only: bool,
+    read_only_commands: Vec<ReadOnlyCommand>,
 }
 
 impl ToolRunner {
@@ -44,10 +56,24 @@ impl ToolRunner {
         Self {
             policy,
             read_only: false,
+            read_only_commands: Vec::new(),
         }
     }
 
-    /// Limit replayable inspection to built-in file reads and directory listing.
+    pub(crate) fn with_read_only_commands(mut self, commands: &[ReadOnlyCommand]) -> Self {
+        self.read_only_commands = commands.to_vec();
+        self
+    }
+
+    pub(crate) fn is_declared_read_only(&self, program: &str, args: &[String]) -> bool {
+        self.policy.allows_program(program)
+            && self
+                .read_only_commands
+                .iter()
+                .any(|command| command.program == program && command.args == args)
+    }
+
+    /// Limit inspection to built-in reads and explicitly declared commands.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
@@ -126,12 +152,12 @@ impl ToolRunner {
     }
 
     fn exec(&self, program: &str, args: &[String]) -> ToolResult {
-        if self.read_only {
+        if self.read_only && !self.is_declared_read_only(program, args) {
             return ToolResult {
                 name: "exec.run".to_owned(),
                 ok: false,
                 output: format!(
-                    "exec denied: {program} is unavailable in a read-only step. Use built-in cat/read or ls/list within the task workspace, or escalate if an external program is needed."
+                    "exec denied: {program} with these arguments is unavailable in a read-only step. Use built-in cat/read, ls/list, or an explicitly declared read-only command."
                 ),
             };
         }
