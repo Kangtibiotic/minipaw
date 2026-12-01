@@ -85,6 +85,7 @@ pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tool_calls: usize,
     pub(crate) deadline: u64,
     pub(crate) live: bool,
+    pub(crate) submit: &'a mut dyn FnMut(&str) -> Result<(), String>,
 }
 
 pub struct MiniCore {
@@ -609,7 +610,7 @@ impl MiniCore {
         system: &str,
         llm: &mut dyn LlmClient,
         record: Option<TaskId>,
-        limits: Option<MiniHowLimits<'_>>,
+        mut limits: Option<MiniHowLimits<'_>>,
     ) -> (SessionTrace, bool) {
         let mut messages = vec![ChatMessage::user(first_user)];
         let mut earlier = std::collections::VecDeque::new();
@@ -617,6 +618,7 @@ impl MiniCore {
         let mut last_cmd: Option<String> = None;
         let mut last_result: Option<String> = None;
         let mut execs: Vec<ExecRecord> = Vec::new();
+        let mut submission_error = None;
         let max_steps = limits.as_ref().map_or_else(max_session_steps, |limits| {
             limits.model_calls.min(max_session_steps())
         });
@@ -687,6 +689,18 @@ impl MiniCore {
                     Directive::Done(output) => {
                         if strict && !combined.is_empty() {
                             break;
+                        }
+                        if let Some(limits) = limits.as_mut() {
+                            if let Err(err) = (limits.submit)(output) {
+                                if live {
+                                    crate::long_task::live_event("Submission rejected", &err);
+                                }
+                                combined.push_str(&format!(
+                                    "The runtime rejected this submission: {err}\nContinue the selected step from the observations above."
+                                ));
+                                submission_error = Some(err);
+                                break;
+                            }
                         }
                         println!("{tag} done{task} steps={steps}");
                         if let Some(task_id) = record {
@@ -816,7 +830,7 @@ impl MiniCore {
         }
 
         eprintln!("{tag} step-limit{task}");
-        let output = format!("Session reached step limit ({max_steps}).");
+        let output = submission_error.unwrap_or_else(|| format!("Session reached step limit ({max_steps})."));
         (SessionTrace { output, steps, execs }, false)
     }
 

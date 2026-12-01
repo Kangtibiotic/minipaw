@@ -22,8 +22,8 @@ const MAX_CHECK_FILE: usize = 1024 * 1024;
 const MAX_ROUND_MODEL_CALLS: usize = 8;
 const MAX_ROUND_TOOL_CALLS: usize = 8;
 
-const PLAN_PROMPT: &str = r#"Plan the user's goal as a dependency graph of up to 12 small, verifiable steps.
-Return only JSON, for example {"steps":[{"id":"inspect","goal":"Inspect input.csv","needs":[]},{"id":"report","goal":"Write the report","needs":["inspect"]}]}.
+const PLAN_PROMPT: &str = r#"Plan the user's goal as a dependency graph within the step limit supplied with the task. Use the fewest steps needed to produce and check the deliverables. For a short read-and-write task, prefer one step. Keep drafting, formatting, and writing one file together.
+Return only JSON, without Markdown fences or backticks. Example: {"steps":[{"id":"inspect","goal":"Inspect input.csv","needs":[]},{"id":"report","goal":"Write the report","needs":["inspect"]}]}.
 Use short ASCII IDs and goals of at most 512 bytes. IDs starting with repair- are reserved. Refer only to step IDs in this plan.
 Each step will be run by a local tool-using agent with at most eight model turns. Group tightly coupled work and avoid redundant inspection steps. Preserve the user's constraints. If waiting is needed, use only a declared trigger.
 Independent checks will be run by the runtime after the plan, so do not include running the acceptance checks as a required step."#;
@@ -32,10 +32,9 @@ const STEP_PROMPT: &str = r#"Execute the selected step. The specification is the
 Use EXEC for local tools and wait for observations before submitting.
 Use EXEC: evidence <round> <tool-index> [byte-offset] to read archived tool output. Round 0 means the current round and tool indices start at 1. Report concise, evidence-based progress, including file paths and findings needed by later steps.
 End with exactly one of these submissions:
-DONE: {"outcome":"complete","note":"What was done and observed","artifacts":["relative/path"],"acceptance_ready":false}
-DONE: {"outcome":"wait","trigger":"declared-trigger-id","note":"Why this step needs to wait"}
+DONE: {"outcome":"complete","note":"What was done and observed","artifacts":[],"acceptance_ready":false}
 DONE: {"outcome":"blocked","note":"Specific prerequisite outside the task's control"}
-An artifacts list may be empty. Include up to two files within the working directory, with paths relative to it preferred. A note must fit in 768 UTF-8 bytes.
+For reading and analysis, submit the findings in note and leave artifacts empty. For a file-producing step, use EXEC to write the file before claiming it. Include up to two existing files within the working directory. A note must fit in 768 UTF-8 bytes.
 Complete the selected step as soon as its result is known. Set acceptance_ready to true if the whole task's artifacts are ready for the user's independent checks. The runtime makes the final decision."#;
 
 #[derive(Serialize, Deserialize)]
@@ -526,7 +525,12 @@ fn advance(
         .collect();
     let remaining_model = task.spec.budget.model_calls - task.model_calls;
     let remaining_tools = task.spec.budget.tool_calls - task.tool_calls;
-    let final_round = task.spec.budget.rounds - task.rounds == 1;
+    let remaining_rounds = task.spec.budget.rounds - task.rounds;
+    // Reserve one round for planning, one for independent acceptance and one model call per step.
+    let max_plan_steps = MAX_PLAN_STEPS
+        .min(remaining_rounds.saturating_sub(2))
+        .min(remaining_model.saturating_sub(1));
+    let final_round = remaining_rounds == 1;
     let final_review = !task.steps.is_empty()
         && task.steps.iter().all(|step| step.waiting_for.is_none())
         && task.tool_calls > 0
@@ -544,6 +548,14 @@ fn advance(
             "Model call budget exhausted",
         );
     } else if task.steps.is_empty() {
+        if max_plan_steps == 0 || remaining_tools < task.spec.checks.len() {
+            return stop(
+                task,
+                store,
+                Status::Exhausted,
+                "Insufficient budget for planning, execution, and independent acceptance",
+            );
+        }
         Action::Plan
     } else {
         let ready = task.steps.iter().position(|step| {
@@ -618,7 +630,12 @@ fn advance(
     match action {
         Action::Plan => {
             round.model_calls = 1;
-            let context = task_context(task, store, &previous_reason)?;
+            let context = format!(
+                "Maximum plan steps: {max_plan_steps}. This is a hard limit after reserving independent acceptance.
+
+{}",
+                task_context(task, store, &previous_reason)?
+            );
             match core
                 .llm
                 .try_chat(PLAN_PROMPT, &[ChatMessage::user(context)])
@@ -627,7 +644,7 @@ fn advance(
                     if live {
                         live_event("Model · plan", &response);
                     }
-                    match parse_plan(&response) {
+                    match parse_bounded_plan(&response, max_plan_steps) {
                         Ok(plan) => task.steps = plan.steps.into_iter().map(Step::from).collect(),
                         Err(err) => task.reason = format!("Invalid plan: {err}"),
                     }
@@ -653,9 +670,22 @@ fn advance(
                 "\nSelected step: {}\n{}\n\n{STEP_PROMPT}",
                 step.spec.id, step.spec.goal
             ));
+            if task.spec.triggers.is_empty() {
+                context.push_str(
+                    "
+No wait triggers are available for this task. Continue with tools or submit the step result.",
+                );
+            } else {
+                context.push_str("
+For an unmet external prerequisite, submit DONE with outcome=wait, a trigger key from the task specification, and a note. Missing local files should be read or created with tools.");
+            }
             // A satisfied trigger is a persisted fact in context. This step can now
             // submit progress or request another unsatisfied trigger.
             step.waiting_for = None;
+            let deadline = task.deadline;
+            let mut submit = |output: &str| {
+                read_submission(task, store, index, output).map_err(|err| err.to_string())
+            };
             let (trace, submitted) = core.run_primary_step(
                 &context,
                 MiniHowLimits {
@@ -663,23 +693,16 @@ fn advance(
                     evidence_dir: &store.dir,
                     model_calls: reserve_model,
                     tool_calls: reserve_tools,
-                    deadline: task.deadline,
+                    deadline,
                     live,
+                    submit: &mut submit,
                 },
             );
             task.steps[index].last_round = Some(task.rounds);
             round.model_calls = trace.steps;
             round.tools = trace.execs;
-            let updated = if submitted {
-                read_submission(task, store, index, &trace.output)
-            } else {
-                Err(invalid(format!(
-                    "Expected a structured DONE submission: {}",
-                    clipped(&trace.output, 320)
-                )))
-            };
-            if let Err(err) = updated {
-                task.reason = clipped(&err.to_string(), 340);
+            if !submitted {
+                task.reason = clipped(&trace.output, 340);
                 let mut note = task.reason.clone();
                 if let Some(last) = round.tools.last() {
                     note.push_str(&format!(
@@ -759,6 +782,17 @@ fn task_context(task: &Task, store: &TaskStore, previous_reason: &str) -> io::Re
     Ok(context)
 }
 
+fn parse_bounded_plan(response: &str, limit: usize) -> io::Result<Plan> {
+    let plan = parse_plan(response)?;
+    if plan.steps.len() > limit {
+        return Err(invalid(format!(
+            "plan has {} steps, but the budget allows at most {limit}. Combine tightly coupled work.",
+            plan.steps.len()
+        )));
+    }
+    Ok(plan)
+}
+
 fn parse_plan(response: &str) -> io::Result<Plan> {
     let plan: Plan = serde_json::from_str(json_body(response))?;
     if plan.steps.is_empty() || plan.steps.len() > MAX_PLAN_STEPS {
@@ -825,7 +859,13 @@ fn read_submission(
             }
             let artifacts = artifacts
                 .iter()
-                .map(|path| artifact_reference(&task.workdir, Path::new(path)))
+                .map(|path| {
+                    artifact_reference(&task.workdir, Path::new(path)).map_err(|err| {
+                        invalid(format!(
+                            "Artifact {path:?} cannot be accepted ({err}). If the selected step already finished and produced no file, submit artifacts: [] and acceptance_ready: false. If this step must create it, use EXEC to write it first."
+                        ))
+                    })
+                })
                 .collect::<io::Result<Vec<_>>>()?;
             step.completed_at_round = Some(task.rounds);
             step.note = note;
@@ -837,7 +877,14 @@ fn read_submission(
                 .spec
                 .triggers
                 .get(&trigger)
-                .ok_or_else(|| invalid("unknown wait trigger"))?;
+                .ok_or_else(|| {
+                    let available = task.spec.triggers.keys().cloned().collect::<Vec<_>>().join(", ");
+                    if available.is_empty() {
+                        invalid(format!("Wait trigger {trigger:?} is unavailable. This task declares no triggers. Continue from the observations or use EXEC to get the required local data."))
+                    } else {
+                        invalid(format!("Wait trigger {trigger:?} is unavailable. Declared triggers: {available}."))
+                    }
+                })?;
             if store.trigger_ready(&trigger, declared, now_epoch_secs()) {
                 return Err(invalid(
                     "wait trigger is already satisfied. Continue using the available evidence.",
@@ -1078,6 +1125,8 @@ fn json_body(text: &str) -> &str {
         .or_else(|| text.strip_prefix("```"))
         .and_then(|text| text.strip_suffix("```"))
         .unwrap_or(text)
+        .trim_end()
+        .trim_end_matches('`')
         .trim()
 }
 
@@ -1107,4 +1156,16 @@ fn write_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
 
 fn invalid(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn plan_accepts_backtick_suffix_and_enforces_budget() {
+    let plan = r#"{"steps":[{"id":"read","goal":"read","needs":[]},{"id":"write","goal":"write","needs":["read"]}]}"#;
+    let fenced = format!("```json\n{plan}`\n```");
+    assert!(parse_bounded_plan(&fenced, 2).is_ok());
+    assert!(parse_bounded_plan(&format!("{plan}`"), 1)
+        .err()
+        .is_some_and(|err| err.to_string().contains("at most 1")));
+    assert!(parse_bounded_plan(plan.trim_end_matches('}'), 2).is_err());
 }
