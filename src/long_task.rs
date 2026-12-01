@@ -206,6 +206,38 @@ struct TaskStore {
     dir: PathBuf,
 }
 
+#[derive(Default)]
+struct RunOptions {
+    watch: bool,
+    live: bool,
+}
+
+impl RunOptions {
+    fn parse(flags: &[String]) -> io::Result<Self> {
+        let mut options = Self::default();
+        for flag in flags {
+            match flag.as_str() {
+                "--watch" if !options.watch => options.watch = true,
+                "--live" if !options.live => options.live = true,
+                _ => return Err(invalid(format!("unknown or duplicate flag: {flag}"))),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Terminal updates are advisory. A closed output pipe must not interrupt a checkpoint.
+pub(crate) fn live_event(label: &str, text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = (|| -> io::Result<()> {
+        writeln!(out, "[{label}]")?;
+        for line in text.lines() {
+            writeln!(out, "  {}", trajectory::terminal_text(line))?;
+        }
+        out.flush()
+    })();
+}
+
 pub(crate) fn run_cli(core: &mut MiniCore, workspace: &Path, args: &[String]) -> io::Result<i32> {
     let [verb, id, rest @ ..] = args else {
         return usage();
@@ -213,13 +245,16 @@ pub(crate) fn run_cli(core: &mut MiniCore, workspace: &Path, args: &[String]) ->
     let root = fs::canonicalize(workspace)?;
     let store = TaskStore::for_id(&root, id)?;
     match (verb.as_str(), rest) {
-        ("start", [file]) => start(core, &root, &store, Path::new(file), false),
-        ("start", [file, flag]) if flag == "--watch" => {
-            start(core, &root, &store, Path::new(file), true)
-        }
-        ("run", []) => drive(core, &root, &store, false),
-        ("run", [flag]) if flag == "--watch" => drive(core, &root, &store, true),
-        ("retry", []) => {
+        ("start", [file, flags @ ..]) => start(
+            core,
+            &root,
+            &store,
+            Path::new(file),
+            RunOptions::parse(flags)?,
+        ),
+        ("run", flags) => drive(core, &root, &store, RunOptions::parse(flags)?),
+        ("retry", flags) => {
+            let options = RunOptions::parse(flags)?;
             {
                 let _lock = store.lock()?;
                 let mut task = store.load()?;
@@ -229,7 +264,7 @@ pub(crate) fn run_cli(core: &mut MiniCore, workspace: &Path, args: &[String]) ->
                 let reason = format!("Round {} ({interrupted}) was interrupted. Inspect current workspace before repeating work.", task.rounds);
                 stop(&mut task, &store, Status::Ready, &reason)?;
             }
-            drive(core, &root, &store, false)
+            drive(core, &root, &store, options)
         }
         ("show", []) => {
             println!("{}", serde_json::to_string_pretty(&store.load()?)?);
@@ -262,7 +297,7 @@ fn start(
     root: &Path,
     store: &TaskStore,
     file: &Path,
-    watch: bool,
+    options: RunOptions,
 ) -> io::Result<i32> {
     let spec: Spec = serde_json::from_slice(&read_limited(file, MAX_SPEC_BYTES)?)?;
     spec.validate()?;
@@ -284,12 +319,12 @@ fn start(
         in_flight: None,
     };
     store.create(&task)?;
-    drive(core, root, store, watch)
+    drive(core, root, store, options)
 }
 
 fn usage() -> io::Result<i32> {
     eprintln!(
-        "usage: minipaw task long start <id> <spec.json> [--watch] | run <id> [--watch] | retry <id> | show <id> | signal <id> <event> | evidence <id> <round> | trajectory <id> [--round <number>]"
+        "usage: minipaw task long start <id> <spec.json> [--watch] [--live] | run <id> [--watch] [--live] | retry <id> [--watch] [--live] | show <id> | signal <id> <event> | evidence <id> <round> | trajectory <id> [--round <number>]"
     );
     Ok(2)
 }
@@ -381,17 +416,27 @@ impl TaskStore {
     }
 }
 
-fn drive(core: &mut MiniCore, workspace: &Path, store: &TaskStore, watch: bool) -> io::Result<i32> {
+fn drive(
+    core: &mut MiniCore,
+    workspace: &Path,
+    store: &TaskStore,
+    options: RunOptions,
+) -> io::Result<i32> {
+    let mut waiting = false;
     loop {
         let task = {
             let _lock = store.lock()?;
             let mut task = store.load()?;
-            advance(core, workspace, store, &mut task)?;
+            advance(core, workspace, store, &mut task, options.live)?;
             task
         };
         match task.status {
-            Status::Ready => {}
-            Status::Waiting if watch => {
+            Status::Ready => waiting = false,
+            Status::Waiting if options.watch => {
+                if options.live && !waiting {
+                    live_event("Waiting", &task.reason);
+                }
+                waiting = true;
                 let next_time = task
                     .steps
                     .iter()
@@ -438,6 +483,7 @@ fn advance(
     workspace: &Path,
     store: &TaskStore,
     task: &mut Task,
+    live: bool,
 ) -> io::Result<()> {
     if matches!(
         task.status,
@@ -557,6 +603,9 @@ fn advance(
     task.model_calls += reserve_model;
     task.tool_calls += reserve_tools;
     store.save(task)?;
+    if live {
+        live_event(&format!("Round {} · {label}", task.rounds), "");
+    }
 
     task.status = Status::Ready;
     let tools = core.task_tools(&workdir);
@@ -575,6 +624,9 @@ fn advance(
                 .try_chat(PLAN_PROMPT, &[ChatMessage::user(context)])
             {
                 Ok(response) => {
+                    if live {
+                        live_event("Model · plan", &response);
+                    }
                     match parse_plan(&response) {
                         Ok(plan) => task.steps = plan.steps.into_iter().map(Step::from).collect(),
                         Err(err) => task.reason = format!("Invalid plan: {err}"),
@@ -582,6 +634,9 @@ fn advance(
                     round.output = response;
                 }
                 Err(err) => {
+                    if live {
+                        live_event("Model request failed", &err);
+                    }
                     task.status = Status::Blocked;
                     task.reason = format!(
                         "Primary model unavailable: {}",
@@ -609,6 +664,7 @@ fn advance(
                     model_calls: reserve_model,
                     tool_calls: reserve_tools,
                     deadline: task.deadline,
+                    live,
                 },
             );
             task.steps[index].last_round = Some(task.rounds);
@@ -637,7 +693,7 @@ fn advance(
             }
             round.output = trace.output;
         }
-        Action::Verify => verify(task, &tools, &mut round),
+        Action::Verify => verify(task, &tools, &mut round, live),
     }
 
     task.model_calls -= reserve_model - round.model_calls;
@@ -648,7 +704,11 @@ fn advance(
     }
     write_json(&store.round_path(task.rounds), &round)?;
     task.in_flight = None;
-    store.save(task)
+    store.save(task)?;
+    if live {
+        live_event(&format!("Saved round {}", task.rounds), &task.reason);
+    }
+    Ok(())
 }
 
 fn stop(task: &mut Task, store: &TaskStore, status: Status, reason: &str) -> io::Result<()> {
@@ -813,14 +873,30 @@ fn artifact_reference(workdir: &Path, path: &Path) -> io::Result<String> {
     }
 }
 
-fn verify(task: &mut Task, tools: &ToolRunner, round: &mut Round) {
+fn verify(task: &mut Task, tools: &ToolRunner, round: &mut Round, live: bool) {
     task.acceptance_requested = false;
     let mut failures = Vec::new();
     for (index, check) in task.spec.checks.iter().enumerate() {
         if now_epoch_secs() >= task.deadline {
             return;
         }
+        if live {
+            live_event(
+                &format!("Checking {}/{}", index + 1, task.spec.checks.len()),
+                "",
+            );
+        }
         let result = check.run(tools);
+        if live {
+            live_event(
+                if result.ok {
+                    "Check passed"
+                } else {
+                    "Check failed"
+                },
+                &clipped(&result.result, 1500),
+            );
+        }
         if !result.ok {
             failures.push(format!(
                 "check {}: {}",

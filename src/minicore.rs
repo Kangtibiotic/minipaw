@@ -84,6 +84,7 @@ pub(crate) struct MiniHowLimits<'a> {
     pub(crate) model_calls: usize,
     pub(crate) tool_calls: usize,
     pub(crate) deadline: u64,
+    pub(crate) live: bool,
 }
 
 pub struct MiniCore {
@@ -620,6 +621,7 @@ impl MiniCore {
             limits.model_calls.min(max_session_steps())
         });
         let strict = limits.is_some();
+        let live = limits.as_ref().is_some_and(|limit| limit.live);
 
         // Stdout label. Shadow runs use a different prefix so an external
         // evaluator's `^minihow step=` regex doesn't accidentally count
@@ -639,14 +641,26 @@ impl MiniCore {
                 break;
             }
             steps += 1;
+            if live {
+                crate::long_task::live_event(&format!("Model · requesting reply {steps}"), "");
+            }
             let response = if strict {
                 match llm.try_chat(system, &messages) {
                     Ok(response) => response,
-                    Err(err) => return (SessionTrace { output: err, steps, execs }, false),
+                    Err(err) => {
+                        if live {
+                            crate::long_task::live_event("Model request failed", &err);
+                        }
+                        return (SessionTrace { output: err, steps, execs }, false);
+                    }
                 }
             } else {
                 llm.chat(system, &messages)
             };
+
+            if live {
+                crate::long_task::live_event(&format!("Model · reply {steps}"), &response);
+            }
 
             // Collect every EXEC: / DONE: directive in order — scan the full
             // response so a model that preambles or batches multiple commands
@@ -694,6 +708,9 @@ impl MiniCore {
                             }
                             return (SessionTrace { output, steps, execs }, false);
                         }
+                        if live {
+                            crate::long_task::live_event("Tool · reused previous result", &crate::memory::clipped(&result, 1500));
+                        }
                         // Otherwise fold the cached result into the combined feedback
                         // and stop executing further directives this turn so the LLM
                         // can re-plan with the accumulated context.
@@ -714,6 +731,9 @@ impl MiniCore {
                         combined.push_str("Tool budget for this round reached. Use the observations to submit your result.\n");
                         break;
                     }
+                    if live {
+                        crate::long_task::live_event("Tool · executing", cmd);
+                    }
                     if let Some(request) = cmd.strip_prefix("evidence ") {
                         match crate::long_task::evidence_excerpt(limits.evidence_dir, request, &execs) {
                             Ok(output) => (true, output),
@@ -729,6 +749,12 @@ impl MiniCore {
                     let result = self.dispatch_exec(cmd);
                     (!result.starts_with("error:"), result)
                 };
+                if live {
+                    crate::long_task::live_event(
+                        if ok { "Tool · OK" } else { "Tool · failed" },
+                        &crate::memory::clipped(&result, 1500),
+                    );
+                }
                 execs.push(ExecRecord {
                     cmd: cmd.to_owned(),
                     ok,

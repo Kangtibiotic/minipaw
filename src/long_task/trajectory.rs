@@ -233,7 +233,7 @@ fn preview(text: &str, budget: usize) -> String {
 }
 
 // Model and tool outputs can contain terminal escape sequences.
-fn terminal_text(text: &str) -> String {
+pub(super) fn terminal_text(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { '�' } else { ch })
         .collect()
