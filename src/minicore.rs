@@ -10,7 +10,10 @@ use crate::planner::classify_message;
 use crate::prompts::PromptStore;
 use crate::skills::SkillRegistry;
 use crate::tools::ToolRunner;
-use crate::types::{now_epoch_secs, AdvisorMode, AgentChoice, MessageClass, TaskId, TaskStatus, ToolResult};
+use crate::types::{
+    now_epoch_secs, AdvisorMode, AgentChoice, MessageClass, PlanStepKind, TaskId, TaskStatus,
+    ToolResult,
+};
 
 const DEFAULT_MAX_SESSION_STEPS: usize = 16;
 
@@ -85,6 +88,8 @@ pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tool_calls: usize,
     pub(crate) deadline: u64,
     pub(crate) live: bool,
+    pub(crate) compact: bool,
+    pub(crate) journal: &'a mut crate::long_task::journal::Journal,
     pub(crate) submit: &'a mut dyn FnMut(&str) -> Result<(), String>,
 }
 
@@ -567,7 +572,9 @@ impl MiniCore {
     ) -> SessionTrace {
         let system = self.minihow_system(&self.tools, subclass);
         let record = record_memory.then_some(task_id);
-        self.minihow_loop(context, &system, llm, record, None).0
+        self.minihow_loop(context, &system, llm, record, None)
+            .expect("unrestricted MiniHow does not use a tool journal")
+            .0
     }
 
     pub(crate) fn task_tools(&self, workdir: &std::path::Path) -> ToolRunner {
@@ -580,7 +587,7 @@ impl MiniCore {
         &mut self,
         context: &str,
         limits: MiniHowLimits<'_>,
-    ) -> (SessionTrace, bool) {
+    ) -> std::io::Result<(SessionTrace, bool)> {
         let mut system = self.minihow_system(limits.tools, None);
         system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
         let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
@@ -611,7 +618,7 @@ impl MiniCore {
         llm: &mut dyn LlmClient,
         record: Option<TaskId>,
         mut limits: Option<MiniHowLimits<'_>>,
-    ) -> (SessionTrace, bool) {
+    ) -> std::io::Result<(SessionTrace, bool)> {
         let mut messages = vec![ChatMessage::user(first_user)];
         let mut earlier = std::collections::VecDeque::new();
         let mut steps = 0;
@@ -653,7 +660,7 @@ impl MiniCore {
                         if live {
                             crate::long_task::live_event("Model request failed", &err);
                         }
-                        return (SessionTrace { output: err, steps, execs }, false);
+                        return Ok((SessionTrace { output: err, steps, execs }, false));
                     }
                 }
             } else {
@@ -678,7 +685,7 @@ impl MiniCore {
                 if let Some(task_id) = record {
                     self.memory.append_message(task_id, "advisor", &output);
                 }
-                return (SessionTrace { output, steps, execs }, false);
+                return Ok((SessionTrace { output, steps, execs }, false));
             }
 
             // Execute every EXEC in order until the first DONE (which terminates).
@@ -706,7 +713,7 @@ impl MiniCore {
                         if let Some(task_id) = record {
                             self.memory.append_message(task_id, "advisor", output);
                         }
-                        return (SessionTrace { output: output.to_owned(), steps, execs }, true);
+                        return Ok((SessionTrace { output: output.to_owned(), steps, execs }, true));
                     }
                     Directive::Exec(ref cmd) => cmd.trim(),
                 };
@@ -720,7 +727,7 @@ impl MiniCore {
                             if let Some(task_id) = record {
                                 self.memory.append_message(task_id, "advisor", &output);
                             }
-                            return (SessionTrace { output, steps, execs }, false);
+                            return Ok((SessionTrace { output, steps, execs }, false));
                         }
                         if live {
                             crate::long_task::live_event("Tool · reused previous result", &crate::memory::clipped(&result, 1500));
@@ -736,29 +743,53 @@ impl MiniCore {
                     }
                 }
 
-                let (ok, result) = if let Some(limits) = &limits {
+                let (ok, result) = if let Some(limits) = limits.as_mut() {
                     if now_epoch_secs() >= limits.deadline {
                         let output = "Deadline reached before tool execution".to_owned();
-                        return (SessionTrace { output, steps, execs }, false);
+                        return Ok((SessionTrace { output, steps, execs }, false));
                     }
                     if execs.len() >= limits.tool_calls {
                         combined.push_str("Tool budget for this round reached. Use the observations to submit your result.\n");
                         break;
                     }
-                    if live {
-                        crate::long_task::live_event("Tool · executing", cmd);
-                    }
-                    if let Some(request) = cmd.strip_prefix("evidence ") {
-                        match crate::long_task::evidence_excerpt(limits.evidence_dir, request, &execs) {
-                            Ok(output) => (true, output),
-                            Err(err) => (false, err.to_string()),
-                        }
-                    } else {
+                    let evidence = cmd.strip_prefix("evidence ");
+                    let step = if evidence.is_none() {
                         let resolved = self.resolve_skill_invocation(cmd);
-                        let step = parse_exec_command(resolved.as_deref().unwrap_or(cmd));
-                        let ToolResult { ok, output, .. } = limits.tools.run_step(&step);
-                        (ok, output)
-                    }
+                        Some(parse_exec_command(resolved.as_deref().unwrap_or(cmd)))
+                    } else {
+                        None
+                    };
+                    let external = match &step {
+                        Some(PlanStepKind::Exec { program, args }) => {
+                            Some(format!("{program:?} {args:?}"))
+                        }
+                        _ => None,
+                    };
+                    let receipt = limits.journal.run(cmd, external, || {
+                        if live {
+                            crate::long_task::live_event("Tool · executing", cmd);
+                        }
+                        let (ok, result) = if let Some(request) = evidence {
+                            match crate::long_task::evidence_excerpt(
+                                limits.evidence_dir,
+                                request,
+                                &execs,
+                            ) {
+                                Ok(output) => (true, output),
+                                Err(err) => (false, err.to_string()),
+                            }
+                        } else {
+                            let ToolResult { ok, output, .. } =
+                                limits.tools.run_step(step.as_ref().unwrap());
+                            (ok, output)
+                        };
+                        ExecRecord {
+                            cmd: cmd.to_owned(),
+                            ok,
+                            result,
+                        }
+                    })?;
+                    (receipt.ok, receipt.result)
                 } else {
                     let result = self.dispatch_exec(cmd);
                     (!result.starts_with("error:"), result)
@@ -819,19 +850,19 @@ impl MiniCore {
                 if let Some(task_id) = record {
                     self.memory.append_message(task_id, "advisor", &output);
                 }
-                return (SessionTrace { output, steps, execs }, false);
+                return Ok((SessionTrace { output, steps, execs }, false));
             }
 
             messages.push(ChatMessage::assistant(response));
             messages.push(ChatMessage::user(combined.trim_end().to_owned()));
-            if strict {
+            if limits.as_ref().is_some_and(|limits| limits.compact) {
                 compact_tool_context(first_user, &mut messages, &mut earlier);
             }
         }
 
         eprintln!("{tag} step-limit{task}");
         let output = submission_error.unwrap_or_else(|| format!("Session reached step limit ({max_steps})."));
-        (SessionTrace { output, steps, execs }, false)
+        Ok((SessionTrace { output, steps, execs }, false))
     }
 
     // MiniWhy: analysis task — LLM reasons, may request memory data via DATA: directive.

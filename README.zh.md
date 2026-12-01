@@ -99,7 +99,10 @@ minipaw task long evidence report 2
 
 - `workdir` 相对 `MINIPAW_WORKSPACE`，默认 `.`。可用 `{"kind":"command","program":"python3","args":["check.py"]}` 添加用户提供的验收程序，以退出码 0 判定通过。命令沿用本地工具权限。相对工作目录用于解析产物和设置命令工作目录，工具进程仍具有系统账户的权限。
 - Primary 只能等待规格声明的触发条件，其他就绪子任务可继续推进。除外部事件外，还可声明 `{"kind":"time","unix_seconds":1796100000}`。带 `--watch` 的进程会轮询唤醒条件。省略此参数时遇到等待会退出，可用 `task long run <id> --watch` 续跑。
-- 长程状态位于 `<workspace>/memory/long-tasks/<id>/`。新一轮从目标、约束、子任务进度和证据索引重建提示。MiniHow 保留近期工具交互和旧交互摘要，可按轮次回读工具结果。若进程在工具操作所在轮次中断，先检查工作目录和证据，再用 `task long retry <id>` 继续。已预留的预算仍计入消耗。
+- 工具调用前保存命令意图，返回后保存结果。用 `task long evidence <id> <round>` 或 `trajectory <id> --round <round>` 查看中断现场。若整轮已写入检查点，`task long run <id>` 会直接恢复。若整轮尚未提交，先确认工具进程已结束、核对实际产物或目标系统，再执行 `task long retry <id> --reconciled "<核对结果>"`。同一任务会拦截中断轮已尝试的同一外部程序与参数。不同命令造成的等价副作用需通过目标系统或操作的幂等键核对。中断轮已预留的预算仍计入消耗。
+- 验收中断后，已收到回执的检查会沿用已有结果。某条检查缺少回执时，先独立确认其结果，在 `retry` 时加 `--check-result pass|fail`。运行时接着执行余下检查。
+- 同一步骤连续三轮未提交有效进展且未得到新工具观察时，若预算足够，Primary 会按证据重拟待办步骤，保留已完成步骤和声明等待的步骤。
+- 长程状态位于 `<workspace>/memory/long-tasks/<id>/`。每轮从任务规格和持久进展重建提示。规格的 `context_mode` 默认为 `"compact"`，保留近期工具交互和旧交互摘要。设为 `"full"` 可保留该轮全部工具交互供对照。两种模式均可用 `EXEC: evidence <round> <tool-index> [byte-offset]` 回读工具结果，轮次 `0` 指当前轮。
 - 预算可省略，默认值与示例相同。总时限包含等待，运行时在模型调用和工具操作前检查时限，已发出的调用也受各自的超时控制。构建需要 Rust 1.89 或更新版本。
 
 ## 配置

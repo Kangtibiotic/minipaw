@@ -47,12 +47,24 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
             numbers.push(number);
         }
     }
+    numbers.extend(task.recoveries.iter().map(|recovery| recovery.round));
+    if task.in_flight.is_some() {
+        numbers.push(task.rounds);
+    }
     numbers.sort_unstable();
     numbers.dedup();
 
     let mut later_attempts = BTreeSet::new();
     let mut timeline = Vec::new();
     for number in numbers.into_iter().rev() {
+        if task.interrupted_round(number) {
+            if selected.is_none_or(|selected| selected == number) {
+                let mut block = Vec::new();
+                write_interrupted(&mut block, &task, &store, number, selected.is_some())?;
+                timeline.push(block);
+            }
+            continue;
+        }
         let round: Round = serde_json::from_reader(File::open(store.round_path(number))?)?;
         if selected.is_none_or(|selected| selected == number) {
             let mut block = Vec::new();
@@ -66,7 +78,7 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
                 round.tools.len()
             )?;
             if selected.is_some() && round.model_calls > 0 && !round.output.is_empty() {
-                let heading = if label == "PLANNED"
+                let heading = if matches!(label, "PLANNED" | "REPLANNED")
                     || serde_json::from_str::<Submission>(json_body(&round.output)).is_ok()
                 {
                     "Model output"
@@ -112,7 +124,7 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
     if let Some(number) = selected.filter(|_| timeline.is_empty()) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("round {number} has no committed evidence"),
+            format!("round {number} has no recorded evidence"),
         ));
     }
 
@@ -130,15 +142,6 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
     for block in timeline.iter().rev() {
         out.write_all(block)?;
     }
-    if let Some(action) = &task.in_flight {
-        writeln!(
-            out,
-            "├─ {:02}  {:?}  {}",
-            task.rounds,
-            task.status,
-            preview(action, 52)
-        )?;
-    }
     writeln!(out, "└─ {:?}  {}", task.status, preview(&task.reason, 116))?;
     let artifacts: BTreeSet<_> = task
         .steps
@@ -152,6 +155,56 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
     Ok(0)
 }
 
+fn write_interrupted(
+    out: &mut impl Write,
+    task: &Task,
+    store: &TaskStore,
+    number: usize,
+    detailed: bool,
+) -> io::Result<()> {
+    let recovery = task
+        .recoveries
+        .iter()
+        .find(|recovery| recovery.round == number);
+    let action = recovery
+        .map(|recovery| recovery.action.as_str())
+        .or_else(|| task.in_flight.as_deref().filter(|_| number == task.rounds))
+        .unwrap_or_default();
+    let status = if recovery.is_some() {
+        "RECONCILED"
+    } else if task.status == Status::Running {
+        "IN FLIGHT"
+    } else {
+        "INTERRUPTED"
+    };
+    writeln!(out, "│")?;
+    writeln!(out, "├─ {number:02}  {status}  {}", preview(action, 52))?;
+    if let Some(recovery) = recovery {
+        writeln!(out, "│      {}", preview(&recovery.note, 116))?;
+    }
+    let Some(attempts) = store.attempts(number)? else {
+        writeln!(out, "│      No tool journal for this round")?;
+        return Ok(());
+    };
+    for (index, attempt) in attempts.iter().enumerate() {
+        let status = match &attempt.result {
+            Some(result) if result.ok => "OK",
+            Some(_) => "FAIL",
+            None => "NO RECEIPT",
+        };
+        writeln!(
+            out,
+            "│      {}. [{status}] {}",
+            index + 1,
+            preview(&attempt.command, 180)
+        )?;
+        if let Some(result) = attempt.result.as_ref().filter(|_| detailed) {
+            writeln!(out, "│          {}", preview(&result.result, 320))?;
+        }
+    }
+    Ok(())
+}
+
 fn summarize(
     task: &Task,
     number: usize,
@@ -159,6 +212,8 @@ fn summarize(
     later_attempts: &BTreeSet<String>,
 ) -> (&'static str, String) {
     match round.action.as_str() {
+        "replan" if round.plan_replaced => ("REPLANNED", round.output.clone()),
+        "replan" => ("PLAN ISSUE", round.output.clone()),
         "plan" => match parse_plan(&round.output) {
             Ok(plan) => {
                 let steps: Vec<_> = plan
