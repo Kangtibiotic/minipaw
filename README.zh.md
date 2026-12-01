@@ -88,8 +88,12 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
 minipaw task long start report task.json --watch
 minipaw task long show report
 minipaw task long signal report data_ready
+minipaw task long trajectory report
+minipaw task long trajectory report --round 2
 minipaw task long evidence report 2
 ```
+
+用 `task long trajectory <id>` 查看逐轮时间线。加 `--round <number>` 可查看当轮的工具命令和输出预览。`task long evidence` 可查看保存的 JSON。
 
 - `workdir` 相对 `MINIPAW_WORKSPACE`，默认 `.`。可用 `{"kind":"command","program":"python3","args":["check.py"]}` 添加用户提供的验收程序，以退出码 0 判定通过。命令沿用本地工具权限。相对工作目录用于解析产物和设置命令工作目录，工具进程仍具有系统账户的权限。
 - Primary 只能等待规格声明的触发条件，其他就绪子任务可继续推进。除外部事件外，还可声明 `{"kind":"time","unix_seconds":1796100000}`。带 `--watch` 的进程会轮询唤醒条件。省略此参数时遇到等待会退出，可用 `task long run <id> --watch` 续跑。

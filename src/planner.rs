@@ -467,6 +467,7 @@ pub fn help_text() -> String {
         "task long show <id>         inspect persistent task state",
         "task long signal <id> <event> deliver a declared event",
         "task long evidence <id> <round> read a round's evidence",
+        "task long trajectory <id> [--round <n>] view the saved timeline and tool results",
         "memory get <key>            read memory",
         "memory set <key> <value>    write memory",
         "gateway run                 run foreground gateway",

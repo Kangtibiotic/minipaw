@@ -36,6 +36,12 @@ pub fn run_from_env() -> io::Result<i32> {
         return uninstall_from_env(&workspace, &args[1..]);
     }
 
+    if let [task, long, command, rest @ ..] = args.as_slice() {
+        if task == "task" && long == "long" && command == "trajectory" {
+            return crate::long_task::trajectory::run(&workspace, rest);
+        }
+    }
+
     std::fs::create_dir_all(&workspace)?;
     let config = AgentConfig::from_env(workspace);
     let mut app = App::new(config);

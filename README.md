@@ -88,8 +88,12 @@ When training/trial detects a divergence, `adjust-meta` is rendered against the 
 minipaw task long start report task.json --watch
 minipaw task long show report
 minipaw task long signal report data_ready
+minipaw task long trajectory report
+minipaw task long trajectory report --round 2
 minipaw task long evidence report 2
 ```
+
+Use `task long trajectory <id>` to view the saved round timeline. Add `--round <number>` for that round’s tool calls and output previews. `task long evidence` prints the saved JSON.
 
 - `workdir` is relative to the runtime workspace and defaults to `.`. You can supply a verifier as `{"kind":"command","program":"python3","args":["check.py"]}`. It runs with the local tool policy and passes on exit code 0. Tool processes operate with the privileges of the system account.
 - Steps can wait for declared events or a UTC trigger such as `{"kind":"time","unix_seconds":1796100000}`. `--watch` polls until a trigger is ready. A run without `--watch` exits on waiting and can resume via `task long run <id> --watch`.

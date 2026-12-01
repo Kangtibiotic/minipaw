@@ -12,6 +12,8 @@ use crate::minicore::{ExecRecord, MiniCore, MiniHowLimits};
 use crate::tools::ToolRunner;
 use crate::types::{now_epoch_secs, PlanStepKind};
 
+pub(crate) mod trajectory;
+
 const MAX_SPEC_BYTES: usize = 12 * 1024;
 const MAX_PLAN_STEPS: usize = 12;
 const MAX_STEPS: usize = 16;
@@ -208,16 +210,8 @@ pub(crate) fn run_cli(core: &mut MiniCore, workspace: &Path, args: &[String]) ->
     let [verb, id, rest @ ..] = args else {
         return usage();
     };
-    if !valid_id(id) {
-        return Err(invalid(
-            "task IDs must be 1–40 ASCII letters, digits, dashes or underscores",
-        ));
-    }
-
     let root = fs::canonicalize(workspace)?;
-    let store = TaskStore {
-        dir: root.join("memory").join("long-tasks").join(id),
-    };
+    let store = TaskStore::for_id(&root, id)?;
     match (verb.as_str(), rest) {
         ("start", [file]) => start(core, &root, &store, Path::new(file), false),
         ("start", [file, flag]) if flag == "--watch" => {
@@ -295,7 +289,7 @@ fn start(
 
 fn usage() -> io::Result<i32> {
     eprintln!(
-        "usage: minipaw task long start <id> <spec.json> [--watch] | run <id> [--watch] | retry <id> | show <id> | signal <id> <event> | evidence <id> <round>"
+        "usage: minipaw task long start <id> <spec.json> [--watch] | run <id> [--watch] | retry <id> | show <id> | signal <id> <event> | evidence <id> <round> | trajectory <id> [--round <number>]"
     );
     Ok(2)
 }
@@ -328,6 +322,17 @@ impl Spec {
 }
 
 impl TaskStore {
+    fn for_id(workspace: &Path, id: &str) -> io::Result<Self> {
+        if !valid_id(id) {
+            return Err(invalid(
+                "task IDs must be 1–40 ASCII letters, digits, dashes or underscores",
+            ));
+        }
+        Ok(Self {
+            dir: workspace.join("memory").join("long-tasks").join(id),
+        })
+    }
+
     fn create(&self, task: &Task) -> io::Result<()> {
         let parent = self.dir.parent().unwrap();
         fs::create_dir_all(parent)?;
