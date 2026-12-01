@@ -69,7 +69,7 @@ When training/trial detects a divergence, `adjust-meta` is rendered against the 
 
 ## Long-horizon primary tasks
 
-`task long` takes a JSON goal, constraints, and independent acceptance checks. The primary plans a dependency graph and runs ready steps through MiniHow. The runtime persists each round and can run final checks as soon as the deliverables are ready. Failed checks guide the remaining steps or create a repair step.
+`task long` takes a JSON goal, constraints, and optional independent acceptance checks. The primary plans a dependency graph and labels each step `what` (answer from notes, no tools), `why` (read-only inspection) or `how` (MiniHow with write access). A one-step plan routes the goal directly. The runtime persists each round and can run final checks as soon as the deliverables are ready. Failed checks guide the remaining steps or create a repair step.
 
 ```json
 {
@@ -86,6 +86,7 @@ When training/trial detects a divergence, `adjust-meta` is rendered against the 
 
 ```sh
 minipaw task long start report task.json --watch --live
+minipaw task long ask explain "What does SOUL.md ask the agent to do?"
 minipaw task long show report
 minipaw task long signal report data_ready
 minipaw task long trajectory report
@@ -101,6 +102,8 @@ Add `--live` to show each visible model reply, tool call, and observation during
 - Steps can wait for declared events or a UTC trigger such as `{"kind":"time","unix_seconds":1796100000}`. `--watch` polls until a trigger is ready. A run without `--watch` exits on waiting and can resume via `task long run <id> --watch`.
 - The worker records each tool invocation before dispatch and saves its result on return. Inspect an interrupted round with `task long evidence <id> <round>` or `trajectory <id> --round <round>`. If the round checkpoint was written, `task long run <id>` restores it. Otherwise, confirm that the tool has stopped, reconcile its effects against the workspace or destination system, and use `task long retry <id> --reconciled "<observation>"`. The task suppresses the same external program and arguments attempted in the interrupted round. Reconcile equivalent operations against the destination system or its idempotency keys. The interrupted round keeps its reserved charges.
 - Recovery reuses recorded acceptance results. If a check lacks a receipt, independently confirm its outcome and supply `--check-result pass|fail` alongside `--reconciled`. The worker runs the remaining checks.
+- `task long ask <id> <text...>` creates a task with no checks. Without checks, the task is done when every step completes, and the step notes are printed as the answer.
+- A `why` step may run only `cat`/`ls` and a fixed set of read-only programs, intersected with `MINIPAW_EXEC_ALLOWLIST`, without shell pipelines or skills. This is a policy guard, not an OS sandbox. A `what` or `why` step that submits `{"outcome":"escalate","note":"..."}`, reports itself blocked, or ends a round without a valid submission is retried next round as `why` or `how`. Interrupted planning, `what` and `why` rounds are replayed automatically.
 - After three rounds on the same step with no accepted progress or fresh tool observations, Primary can revise pending steps within the remaining budget. Completed steps and steps with declared waits are retained.
 - Checkpoints and evidence live under `<workspace>/memory/long-tasks/<id>/`. Each round reconstructs context from the spec and saved progress. The spec defaults to `"context_mode": "compact"`. MiniHow compresses only when the next request's system prompt and message contents exceed `context_limit_bytes` (32,768 UTF-8 bytes by default). It summarizes older tool exchanges first and preserves the latest observation as far as the budget allows. Set the byte budget for your model's context window and output headroom. Use `"context_mode": "full"` to bypass this budget and retain the round's tool exchanges for comparison. Both modes can retrieve tool results with `EXEC: evidence <round> <tool-index> [byte-offset]`. Round `0` means the current round.
 - The example shows the default budgets. The wall-clock budget includes waits. In-flight requests and tools have their own timeouts. Building requires Rust 1.89 or newer.

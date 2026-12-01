@@ -88,6 +88,7 @@ pub(crate) enum PrimaryStep {
 
 pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tools: &'a ToolRunner,
+    pub(crate) kind: crate::long_task::StepKind,
     pub(crate) evidence_dir: &'a std::path::Path,
     pub(crate) model_calls: usize,
     pub(crate) tool_calls: usize,
@@ -593,8 +594,7 @@ impl MiniCore {
         context: &str,
         limits: MiniHowLimits<'_>,
     ) -> std::io::Result<PrimaryStep> {
-        let mut system = self.minihow_system(limits.tools, None);
-        system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
+        let system = self.primary_step_system(limits.tools, limits.kind);
         if let Some(limit) = limits.context_limit_bytes {
             const MIN_TOOL_HISTORY_BYTES: usize = 512;
             let required = system.len() + context.len() + MIN_TOOL_HISTORY_BYTES;
@@ -608,6 +608,40 @@ impl MiniCore {
         let outcome = self.minihow_loop(context, &system, llm.as_mut(), None, Some(limits));
         self.llm = llm;
         outcome.map(|(trace, submitted)| PrimaryStep::Executed(trace, submitted))
+    }
+
+    /// System prompt for one long-task node. Each kind starts from the class
+    /// prompt in the workspace, so rules appended there also apply here.
+    fn primary_step_system(&self, tools: &ToolRunner, kind: crate::long_task::StepKind) -> String {
+        use crate::long_task::StepKind;
+        match kind {
+            StepKind::How => {
+                let mut system = self.minihow_system(tools, None);
+                system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
+                system
+            }
+            StepKind::Why => {
+                let workspace = tools.policy().workspace.display().to_string();
+                let mut system = self.prompts.render(
+                    MessageClass::MiniHow,
+                    &[
+                        ("soul", SOUL),
+                        ("os", &self.os_info),
+                        ("workspace", &workspace),
+                        ("skills", ""),
+                    ],
+                );
+                system.push_str("\nFor this task, you are an analysis agent on a read-only step. Use one read-only EXEC command at a time to inspect files or system state; scripts, shell pipelines, redirection and file writes are unavailable. If a rule above asks for a script or computation, submit outcome escalate instead. Close the step as soon as the findings are known. Follow the structured DONE format in the task instructions.");
+                system
+            }
+            StepKind::What => {
+                let mut system = self
+                    .prompts
+                    .render(MessageClass::MiniWhat, &[("soul", SOUL), ("memory", "")]);
+                system.push_str("\nFor this task, tools are unavailable. Answer from the task specification and earlier step notes. Reply with one line starting with DONE: followed by the structured JSON submission described in the task instructions.");
+                system
+            }
+        }
     }
 
     fn minihow_system(&self, tools: &ToolRunner, subclass: Option<&str>) -> String {
@@ -686,7 +720,8 @@ impl MiniCore {
                         if live {
                             crate::long_task::live_event("Model request failed", &err);
                         }
-                        return Ok((SessionTrace { output: err, steps, execs }, false));
+                        let output = format!("{}{err}", crate::long_task::MODEL_FAILURE_PREFIX);
+                        return Ok((SessionTrace { output, steps, execs }, false));
                     }
                 }
             } else {
@@ -780,7 +815,10 @@ impl MiniCore {
                     }
                     let evidence = cmd.strip_prefix("evidence ");
                     let step = if evidence.is_none() {
-                        let resolved = self.resolve_skill_invocation(cmd);
+                        // Skills may have side effects, so read-only steps run commands as written.
+                        let resolved = (!limits.tools.is_read_only())
+                            .then(|| self.resolve_skill_invocation(cmd))
+                            .flatten();
                         Some(parse_exec_command(resolved.as_deref().unwrap_or(cmd)))
                     } else {
                         None

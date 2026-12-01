@@ -69,7 +69,7 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
 
 ## Primary 长程任务
 
-`task long` 接收一份 JSON 规格。Primary 生成子任务依赖图，逐次用 MiniHow 执行就绪子任务。每轮保存状态、工具结果和产物路径。产物就绪后，运行时执行用户指定的独立检查。验收失败会把缺项反馈给后续子任务，必要时新增修复子任务。
+`task long` 接收一份 JSON 规格，独立检查可选。Primary 生成子任务依赖图，并给每个子任务标注类型：`what` 依据已有笔记作答、不用工具，`why` 只读检查与分析，`how` 由 MiniHow 读写执行。计划只有一步时即为直接路由。每轮保存状态、工具结果和产物路径。产物就绪后，运行时执行用户指定的独立检查。验收失败会把缺项反馈给后续子任务，必要时新增修复子任务。
 
 ```json
 {
@@ -86,6 +86,7 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
 
 ```sh
 minipaw task long start report task.json --watch --live
+minipaw task long ask explain "SOUL.md 要求 agent 做什么？"
 minipaw task long show report
 minipaw task long signal report data_ready
 minipaw task long trajectory report
@@ -101,6 +102,8 @@ minipaw task long evidence report 2
 - Primary 只能等待规格声明的触发条件，其他就绪子任务可继续推进。除外部事件外，还可声明 `{"kind":"time","unix_seconds":1796100000}`。带 `--watch` 的进程会轮询唤醒条件。省略此参数时遇到等待会退出，可用 `task long run <id> --watch` 续跑。
 - 工具调用前保存命令意图，返回后保存结果。用 `task long evidence <id> <round>` 或 `trajectory <id> --round <round>` 查看中断现场。若整轮已写入检查点，`task long run <id>` 会直接恢复。若整轮尚未提交，先确认工具进程已结束、核对实际产物或目标系统，再执行 `task long retry <id> --reconciled "<核对结果>"`。同一任务会拦截中断轮已尝试的同一外部程序与参数。不同命令造成的等价副作用需通过目标系统或操作的幂等键核对。中断轮已预留的预算仍计入消耗。
 - 验收中断后，已收到回执的检查会沿用已有结果。某条检查缺少回执时，先独立确认其结果，在 `retry` 时加 `--check-result pass|fail`。运行时接着执行余下检查。
+- `task long ask <id> <文本...>` 创建不带检查的任务。没有检查时，全部子任务完成即为 Done，并打印各子任务笔记作为回答。
+- `why` 子任务只能使用 `cat`/`ls` 和固定的只读程序（与 `MINIPAW_EXEC_ALLOWLIST` 取交集），不能用 shell 管道或 skill。这是策略约束，不是系统沙箱。`what` 或 `why` 子任务提交 `{"outcome":"escalate","note":"..."}`、报告受阻或一轮内未有效提交时，下一轮升级为 `why` 或 `how` 重试。规划、`what` 和 `why` 轮中断后会自动重放。
 - 同一步骤连续三轮未提交有效进展且未得到新工具观察时，若预算足够，Primary 会按证据重拟待办步骤，保留已完成步骤和声明等待的步骤。
 - 长程状态位于 `<workspace>/memory/long-tasks/<id>/`。每轮从任务规格和持久进展重建提示。规格的 `context_mode` 默认为 `"compact"`。MiniHow 只在下一次请求的系统提示与消息正文合计超过 `context_limit_bytes`（默认 32768 个 UTF-8 字节）时压缩，优先摘要较早交互，保留最新观察。可按所用模型的上下文窗口和预留输出空间调整该字节预算。设为 `"full"` 可跳过此预算控制，保留该轮全部工具交互供对照。两种模式均可用 `EXEC: evidence <round> <tool-index> [byte-offset]` 回读工具结果，轮次 `0` 指当前轮。
 - 预算可省略，默认值与示例相同。总时限包含等待，运行时在模型调用和工具操作前检查时限，已发出的调用也受各自的超时控制。构建需要 Rust 1.89 或更新版本。

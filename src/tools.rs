@@ -33,18 +33,93 @@ impl ToolPolicy {
     }
 }
 
+/// Programs an analysis (`why`) step may run. Inspection only; anything that
+/// could write files or change system state needs a `how` step.
+pub const READ_ONLY_PROGRAMS: &[&str] = &[
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "find",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "pwd",
+    "date",
+    "diff",
+    "cmp",
+    "sort",
+    "md5sum",
+    "sha256sum",
+    "basename",
+    "dirname",
+    "realpath",
+];
+
+/// Arguments that let an otherwise read-only program write or execute.
+const WRITE_ARGUMENTS: &[(&str, &[&str])] = &[
+    (
+        "find",
+        &[
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ],
+    ),
+    ("sort", &["-o", "--output"]),
+    ("date", &["-s", "--set"]),
+];
+
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
     policy: ToolPolicy,
+    read_only: bool,
 }
 
 impl ToolRunner {
     pub fn new(policy: ToolPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            read_only: false,
+        }
+    }
+
+    /// Restrict external programs to `READ_ONLY_PROGRAMS` (still subject to the
+    /// user's allowlist). Skills and shell scripts are unavailable. This is a
+    /// policy guard for replay-safe analysis, not an OS sandbox.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn policy(&self) -> &ToolPolicy {
         &self.policy
+    }
+
+    fn read_only_denial(&self, program: &str, args: &[String]) -> Option<String> {
+        if !READ_ONLY_PROGRAMS.contains(&program) {
+            return Some(format!(
+                "exec denied: this is a read-only analysis step and {program} is unavailable. Shell pipelines, redirection and scripts are also unavailable. Use one read-only command per EXEC ({}), or submit outcome escalate if the step must write files or run other programs.",
+                READ_ONLY_PROGRAMS.join(", ")
+            ));
+        }
+        let forbidden = WRITE_ARGUMENTS
+            .iter()
+            .find(|(name, _)| *name == program)
+            .map_or(&[][..], |(_, flags)| *flags);
+        args.iter()
+            .find(|arg| {
+                forbidden
+                    .iter()
+                    .any(|flag| arg.as_str() == *flag || arg.starts_with(&format!("{flag}=")))
+            })
+            .map(|arg| {
+                format!("exec denied: {program} {arg} can write or execute, which a read-only analysis step cannot do. Submit outcome escalate if this is needed.")
+            })
     }
 
     pub fn run_step(&self, step: &PlanStepKind) -> ToolResult {
@@ -87,6 +162,17 @@ impl ToolRunner {
     }
 
     fn exec(&self, program: &str, args: &[String]) -> ToolResult {
+        if let Some(output) = self
+            .read_only
+            .then(|| self.read_only_denial(program, args))
+            .flatten()
+        {
+            return ToolResult {
+                name: "exec.run".to_owned(),
+                ok: false,
+                output,
+            };
+        }
         if !self.policy.allows_program(program) {
             return ToolResult {
                 name: "exec.run".to_owned(),
@@ -228,5 +314,53 @@ mod tests {
 
         assert!(!result.ok);
         assert!(result.output.contains("denied"));
+    }
+
+    #[test]
+    fn read_only_runner_allows_inspection_and_denies_writes() {
+        let dir = std::env::temp_dir().join(format!("minipaw-ro-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
+        let runner = ToolRunner::new(ToolPolicy {
+            workspace: dir.clone(),
+            max_file_bytes: 1024,
+            max_output_bytes: 1024,
+            timeout: Duration::from_secs(5),
+            allow_exec: true,
+            allowed_exec: BTreeSet::new(),
+            skill_exec: BTreeSet::new(),
+        })
+        .read_only();
+        let exec = |program: &str, args: &[&str]| {
+            runner.run_step(&PlanStepKind::Exec {
+                program: program.to_owned(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            })
+        };
+
+        let grep = exec("grep", &["beta", "a.txt"]);
+        assert!(grep.ok, "{}", grep.output);
+        assert!(grep.output.contains("beta"));
+        assert!(
+            runner
+                .run_step(&PlanStepKind::ReadFile("a.txt".to_owned()))
+                .ok
+        );
+        for (program, args) in [
+            ("sh", &["-c", "echo x > b.txt"][..]),
+            ("python3", &["-c", "print(1)"][..]),
+            ("find", &[".", "-delete"][..]),
+            ("sort", &["--output=b.txt", "a.txt"][..]),
+        ] {
+            let result = exec(program, args);
+            assert!(
+                !result.ok && result.output.contains("read-only"),
+                "{program}: {}",
+                result.output
+            );
+        }
+        assert!(!dir.join("b.txt").exists());
+        assert!(dir.join("a.txt").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

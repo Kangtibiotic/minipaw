@@ -69,11 +69,18 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
         if selected.is_none_or(|selected| selected == number) {
             let mut block = Vec::new();
             let (label, note) = summarize(&task, number, &round, &later_attempts);
+            let mut action = round.action.clone();
+            if let Some(kind) = round.kind {
+                action.push_str(&format!(" [{}]", kind.label()));
+            }
+            if let Some(next) = round.escalated_to {
+                action.push_str(&format!(" → {}", next.label()));
+            }
             writeln!(block, "│")?;
             writeln!(
                 block,
                 "├─ {number:02}  {label:<12} {}  ·  model {} / tools {}",
-                preview(&round.action, 52),
+                preview(&action, 52),
                 round.model_calls,
                 round.tools.len()
             )?;
@@ -220,10 +227,11 @@ fn summarize(
                     .steps
                     .iter()
                     .map(|step| {
+                        let node = format!("{}[{}]", step.id, step.kind.label());
                         if step.needs.is_empty() {
-                            step.id.clone()
+                            node
                         } else {
-                            format!("{} ← {}", step.id, step.needs.join(" + "))
+                            format!("{node} ← {}", step.needs.join(" + "))
                         }
                     })
                     .collect();

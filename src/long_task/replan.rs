@@ -77,7 +77,7 @@ pub(super) fn run(
             ));
         }
     }
-    const PROMPT: &str = "Revise a stalled task plan using the tool evidence. Identify which prerequisite, action, permission or input is missing based on the observations. Write the needed action and how to verify it in the new step goals. Preserve completed steps and steps with declared waits by omitting them from the replacement; dependencies can reference their existing IDs. For a restriction outside the task's control, have a step report the specific blocker rather than repeat an unchanged action. Return only JSON of the form {\"steps\":[{\"id\":\"short-id\",\"goal\":\"action and evidence\",\"needs\":[]}]} within the supplied step limit.";
+    const PROMPT: &str = "Revise a stalled task plan using the tool evidence. Identify which prerequisite, action, permission or input is missing based on the observations. Write the needed action and how to verify it in the new step goals. Preserve completed steps and steps with declared waits by omitting them from the replacement; dependencies can reference their existing IDs. For a restriction outside the task's control, have a step report the specific blocker rather than repeat an unchanged action. Give every step a kind: \"what\" answers from notes without tools, \"why\" inspects with read-only commands, \"how\" writes files, runs scripts or changes state. Keep each goal within 512 bytes. Return only JSON of the form {\"steps\":[{\"id\":\"short-id\",\"kind\":\"how\",\"goal\":\"action and evidence\",\"needs\":[]}]} within the supplied step limit.";
     round.model_calls = 1;
     match core.llm.try_chat(PROMPT, &[ChatMessage::user(context)]) {
         Ok(response) => {
