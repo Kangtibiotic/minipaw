@@ -81,6 +81,11 @@ impl SessionTrace {
     }
 }
 
+pub(crate) enum PrimaryStep {
+    Executed(SessionTrace, bool),
+    ContextTooLarge(String),
+}
+
 pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tools: &'a ToolRunner,
     pub(crate) evidence_dir: &'a std::path::Path,
@@ -88,7 +93,7 @@ pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tool_calls: usize,
     pub(crate) deadline: u64,
     pub(crate) live: bool,
-    pub(crate) compact: bool,
+    pub(crate) context_limit_bytes: Option<usize>,
     pub(crate) journal: &'a mut crate::long_task::journal::Journal,
     pub(crate) submit: &'a mut dyn FnMut(&str) -> Result<(), String>,
 }
@@ -587,13 +592,22 @@ impl MiniCore {
         &mut self,
         context: &str,
         limits: MiniHowLimits<'_>,
-    ) -> std::io::Result<(SessionTrace, bool)> {
+    ) -> std::io::Result<PrimaryStep> {
         let mut system = self.minihow_system(limits.tools, None);
         system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
+        if let Some(limit) = limits.context_limit_bytes {
+            const MIN_TOOL_HISTORY_BYTES: usize = 512;
+            let required = system.len() + context.len() + MIN_TOOL_HISTORY_BYTES;
+            if required > limit {
+                return Ok(PrimaryStep::ContextTooLarge(format!(
+                    "MiniHow needs a context_limit_bytes of at least {required} to fit the system and task prompts and leave {MIN_TOOL_HISTORY_BYTES} bytes for tool history (configured: {limit})"
+                )));
+            }
+        }
         let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
         let outcome = self.minihow_loop(context, &system, llm.as_mut(), None, Some(limits));
         self.llm = llm;
-        outcome
+        outcome.map(|(trace, submitted)| PrimaryStep::Executed(trace, submitted))
     }
 
     fn minihow_system(&self, tools: &ToolRunner, subclass: Option<&str>) -> String {
@@ -648,6 +662,18 @@ impl MiniCore {
         for _ in 0..max_steps {
             if limits.as_ref().is_some_and(|limit| now_epoch_secs() >= limit.deadline) {
                 break;
+            }
+            if let Some(limit) = limits.as_ref().and_then(|limits| limits.context_limit_bytes) {
+                if let Some((before, after)) =
+                    compact_tool_context(system, first_user, limit, &mut messages, &mut earlier)
+                {
+                    if live {
+                        crate::long_task::live_event(
+                            "Context · compacted",
+                            &format!("{before} → {after} bytes (limit {limit})"),
+                        );
+                    }
+                }
             }
             steps += 1;
             if live {
@@ -855,9 +881,6 @@ impl MiniCore {
 
             messages.push(ChatMessage::assistant(response));
             messages.push(ChatMessage::user(combined.trim_end().to_owned()));
-            if limits.as_ref().is_some_and(|limits| limits.compact) {
-                compact_tool_context(first_user, &mut messages, &mut earlier);
-            }
         }
 
         eprintln!("{tag} step-limit{task}");

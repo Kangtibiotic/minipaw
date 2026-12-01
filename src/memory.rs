@@ -367,36 +367,56 @@ impl RecentContext {
     }
 }
 
-/// Maintain the task prompt, two recent action/observation pairs, and a
-/// bounded digest of older pairs. The caller retains the tool receipts.
+/// Count prompt content in UTF-8 bytes, independently of the model's tokenizer.
+pub(crate) fn context_bytes(system: &str, messages: &[ChatMessage]) -> usize {
+    system.len() + messages.iter().map(|message| message.content.len()).sum::<usize>()
+}
+
+/// Reduce tool history only when the next request exceeds its content budget.
+/// Original tool receipts remain available to the caller.
 pub(crate) fn compact_tool_context(
+    system: &str,
     task_prompt: &str,
+    limit: usize,
     messages: &mut Vec<ChatMessage>,
     earlier: &mut VecDeque<String>,
-) {
-    const RECENT_PAIRS: usize = 2;
+) -> Option<(usize, usize)> {
     const DIGEST_PAIRS: usize = 6;
-    let end = messages.len();
-    messages[end - 2].content = clipped(&messages[end - 2].content, 2_048);
-    messages[end - 1].content = clipped(&messages[end - 1].content, 6_144);
-    if end <= 1 + 2 * RECENT_PAIRS {
-        return;
+    let before = context_bytes(system, messages);
+    if before <= limit {
+        return None;
     }
 
-    let mut oldest = messages.drain(1..3);
-    let action = oldest.next().unwrap();
-    let observation = oldest.next().unwrap();
-    drop(oldest);
-    earlier.push_back(format!(
-        "{}\n{}",
-        clipped(&action.content, 256),
-        clipped(&observation.content, 384)
-    ));
-    if earlier.len() > DIGEST_PAIRS {
-        earlier.pop_front();
+    while messages.len() > 3 && context_bytes(system, messages) > limit {
+        let mut pair = messages.drain(1..3);
+        let action = pair.next().unwrap();
+        let observation = pair.next().unwrap();
+        drop(pair);
+        earlier.push_back(format!(
+            "{}\n{}",
+            clipped(&action.content, 256),
+            clipped(&observation.content, 384)
+        ));
+        if earlier.len() > DIGEST_PAIRS {
+            earlier.pop_front();
+        }
+        let digest = earlier.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+        messages[0].content =
+            format!("{task_prompt}\n\nEarlier tool exchanges (excerpts):\n{digest}");
     }
-    let digest = earlier.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
-    messages[0].content = format!("{task_prompt}\n\nEarlier tool exchanges (excerpts):\n{digest}");
+
+    if context_bytes(system, messages) > limit {
+        // Keep the newest tool observation, and spend at most a quarter of the
+        // remaining bytes on its command and a quarter on the older digest.
+        let available = limit - system.len() - task_prompt.len();
+        let digest = clipped(&messages[0].content[task_prompt.len()..], available / 4);
+        messages[0].content = format!("{task_prompt}{digest}");
+        let command = clipped(&messages[1].content, available / 4);
+        let observation_limit = available - digest.len() - command.len();
+        messages[1].content = command;
+        messages[2].content = clipped(&messages[2].content, observation_limit);
+    }
+    Some((before, context_bytes(system, messages)))
 }
 
 /// Preserve UTF-8 and include the omission marker within the byte budget.
@@ -455,6 +475,47 @@ fn cap_bytes(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_context_within_budget_keeps_every_exchange() {
+        let mut messages = vec![ChatMessage::user("task")];
+        for _ in 0..4 {
+            messages.push(ChatMessage::assistant("EXEC: read records"));
+            messages.push(ChatMessage::user("temperature".repeat(700)));
+        }
+        let mut earlier = VecDeque::new();
+        let exact_limit = context_bytes("system", &messages);
+        assert!(compact_tool_context("system", "task", exact_limit, &mut messages, &mut earlier)
+            .is_none());
+        assert_eq!(messages.len(), 9);
+        assert_eq!(messages[2].content, "temperature".repeat(700));
+        assert!(earlier.is_empty());
+    }
+
+    #[test]
+    fn tool_context_over_budget_keeps_recent_observation_and_caps_large_output() {
+        let system = "system prompt";
+        let task = "task instructions";
+        let original = "观测".repeat(1_000);
+        let mut messages = vec![
+            ChatMessage::user(task),
+            ChatMessage::assistant("EXEC: read earlier"),
+            ChatMessage::user("old observation".repeat(100)),
+            ChatMessage::assistant("EXEC: read recent"),
+            ChatMessage::user(&original),
+        ];
+        let mut earlier = VecDeque::new();
+        let (before, after) =
+            compact_tool_context(system, task, 768, &mut messages, &mut earlier).unwrap();
+
+        assert!(before > 768 && after <= 768);
+        assert!(messages[0].content.starts_with(task));
+        assert!(messages[0].content.contains("Earlier tool exchanges"));
+        assert_eq!(messages[1].content, "EXEC: read recent");
+        assert!(messages[2].content.starts_with("观测"));
+        assert!(messages[2].content.ends_with('…'));
+        assert_eq!(messages.len(), 3);
+    }
 
     #[test]
     fn progressive_memory_loads_index_then_relevant_details() {

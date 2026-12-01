@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::ChatMessage;
 use crate::memory::clipped;
-use crate::minicore::{ExecRecord, MiniCore, MiniHowLimits};
+use crate::minicore::{ExecRecord, MiniCore, MiniHowLimits, PrimaryStep};
 use crate::tools::ToolRunner;
 use crate::types::{now_epoch_secs, PlanStepKind};
 
@@ -64,6 +64,12 @@ struct Spec {
     budget: Budget,
     #[serde(default)]
     context_mode: ContextMode,
+    #[serde(default = "default_context_limit_bytes")]
+    context_limit_bytes: usize,
+}
+
+fn default_context_limit_bytes() -> usize {
+    32 * 1024
 }
 
 fn default_workdir() -> PathBuf {
@@ -372,6 +378,9 @@ impl Spec {
         }
         if self.triggers.keys().any(|id| !valid_id(id)) {
             return Err(invalid("invalid trigger ID"));
+        }
+        if self.context_limit_bytes == 0 {
+            return Err(invalid("context_limit_bytes must be positive"));
         }
         let budget = &self.budget;
         if budget.rounds == 0
@@ -833,11 +842,12 @@ For an unmet external prerequisite, submit DONE with outcome=wait, a trigger key
             // submit progress or request another unsatisfied trigger.
             step.waiting_for = None;
             let deadline = task.deadline;
-            let compact = task.spec.context_mode == ContextMode::Compact;
+            let context_limit_bytes = (task.spec.context_mode == ContextMode::Compact)
+                .then_some(task.spec.context_limit_bytes);
             let mut submit = |output: &str| {
                 read_submission(task, store, index, output).map_err(|err| err.to_string())
             };
-            let (trace, submitted) = core.run_primary_step(
+            let outcome = core.run_primary_step(
                 &context,
                 MiniHowLimits {
                     tools: &tools,
@@ -846,32 +856,41 @@ For an unmet external prerequisite, submit DONE with outcome=wait, a trigger key
                     tool_calls: reserve_tools,
                     deadline,
                     live,
-                    compact,
+                    context_limit_bytes,
                     journal: &mut journal,
                     submit: &mut submit,
                 },
             )?;
             task.steps[index].last_round = Some(task.rounds);
-            round.model_calls = trace.steps;
-            round.tools = trace.execs;
-            if !submitted {
-                task.reason = clipped(&trace.output, 340);
-                let mut note = task.reason.clone();
-                if let Some(last) = round.tools.last() {
-                    note.push_str(&format!(
-                        "\nLatest observation (ok={}): {}\n{}",
-                        last.ok,
-                        clipped(&last.cmd, 120),
-                        clipped(&last.result, 220)
-                    ));
+            match outcome {
+                PrimaryStep::Executed(trace, submitted) => {
+                    round.model_calls = trace.steps;
+                    round.tools = trace.execs;
+                    if !submitted {
+                        task.reason = clipped(&trace.output, 340);
+                        let mut note = task.reason.clone();
+                        if let Some(last) = round.tools.last() {
+                            note.push_str(&format!(
+                                "\nLatest observation (ok={}): {}\n{}",
+                                last.ok,
+                                clipped(&last.cmd, 120),
+                                clipped(&last.result, 220)
+                            ));
+                        }
+                        task.steps[index].note = clipped(&note, MAX_NOTE_BYTES);
+                    }
+                    round.output = trace.output;
+                    if submitted {
+                        task.stalled_rounds.clear();
+                    } else {
+                        replan::track(task, store, &round)?;
+                    }
                 }
-                task.steps[index].note = clipped(&note, MAX_NOTE_BYTES);
-            }
-            round.output = trace.output;
-            if submitted {
-                task.stalled_rounds.clear();
-            } else {
-                replan::track(task, store, &round)?;
+                PrimaryStep::ContextTooLarge(reason) => {
+                    task.status = Status::Blocked;
+                    task.reason = reason.clone();
+                    round.output = reason;
+                }
             }
         }
         Action::Verify => {
