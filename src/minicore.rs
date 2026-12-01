@@ -631,7 +631,7 @@ impl MiniCore {
                         ("skills", ""),
                     ],
                 );
-                system.push_str("\nFor this task, you are an analysis agent on a read-only step. Use one read-only EXEC command at a time to inspect files or system state; scripts, shell pipelines, redirection and file writes are unavailable. If a rule above asks for a script or computation, submit outcome escalate instead. Close the step as soon as the findings are known. Follow the structured DONE format in the task instructions.");
+                system.push_str("\nFor this task, you are an analysis agent on a read-only step. Use built-in cat/read and ls/list on paths inside the task workspace or use evidence to inspect saved observations. External programs are unavailable. If a rule above asks for a script or computation, submit outcome escalate instead. Close the step as soon as the findings are known. Follow the structured DONE format in the task instructions.");
                 system
             }
             StepKind::What => {
@@ -824,7 +824,7 @@ impl MiniCore {
                         None
                     };
                     let external = match &step {
-                        Some(PlanStepKind::Exec { program, args }) => {
+                        Some(PlanStepKind::Exec { program, args }) if !limits.tools.is_read_only() => {
                             Some(format!("{program:?} {args:?}"))
                         }
                         _ => None,

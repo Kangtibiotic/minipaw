@@ -33,43 +33,6 @@ impl ToolPolicy {
     }
 }
 
-/// Programs an analysis (`why`) step may run. Inspection only; anything that
-/// could write files or change system state needs a `how` step.
-pub const READ_ONLY_PROGRAMS: &[&str] = &[
-    "head",
-    "tail",
-    "wc",
-    "grep",
-    "find",
-    "stat",
-    "file",
-    "du",
-    "df",
-    "pwd",
-    "date",
-    "diff",
-    "cmp",
-    "sort",
-    "md5sum",
-    "sha256sum",
-    "basename",
-    "dirname",
-    "realpath",
-];
-
-/// Arguments that let an otherwise read-only program write or execute.
-const WRITE_ARGUMENTS: &[(&str, &[&str])] = &[
-    (
-        "find",
-        &[
-            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
-            "-fls",
-        ],
-    ),
-    ("sort", &["-o", "--output"]),
-    ("date", &["-s", "--set"]),
-];
-
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
     policy: ToolPolicy,
@@ -84,9 +47,7 @@ impl ToolRunner {
         }
     }
 
-    /// Restrict external programs to `READ_ONLY_PROGRAMS` (still subject to the
-    /// user's allowlist). Skills and shell scripts are unavailable. This is a
-    /// policy guard for replay-safe analysis, not an OS sandbox.
+    /// Limit replayable inspection to built-in file reads and directory listing.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
@@ -98,28 +59,6 @@ impl ToolRunner {
 
     pub fn policy(&self) -> &ToolPolicy {
         &self.policy
-    }
-
-    fn read_only_denial(&self, program: &str, args: &[String]) -> Option<String> {
-        if !READ_ONLY_PROGRAMS.contains(&program) {
-            return Some(format!(
-                "exec denied: this is a read-only analysis step and {program} is unavailable. Shell pipelines, redirection and scripts are also unavailable. Use one read-only command per EXEC ({}), or submit outcome escalate if the step must write files or run other programs.",
-                READ_ONLY_PROGRAMS.join(", ")
-            ));
-        }
-        let forbidden = WRITE_ARGUMENTS
-            .iter()
-            .find(|(name, _)| *name == program)
-            .map_or(&[][..], |(_, flags)| *flags);
-        args.iter()
-            .find(|arg| {
-                forbidden
-                    .iter()
-                    .any(|flag| arg.as_str() == *flag || arg.starts_with(&format!("{flag}=")))
-            })
-            .map(|arg| {
-                format!("exec denied: {program} {arg} can write or execute, which a read-only analysis step cannot do. Submit outcome escalate if this is needed.")
-            })
     }
 
     pub fn run_step(&self, step: &PlanStepKind) -> ToolResult {
@@ -135,9 +74,32 @@ impl ToolRunner {
         }
     }
 
-    fn read_file(&self, requested: &str) -> ToolResult {
+    fn resolve_path(&self, requested: &str) -> io::Result<PathBuf> {
         let path = workspace_path(&self.policy.workspace, requested);
-        let output = match read_limited(&path, self.policy.max_file_bytes) {
+        if !self.read_only {
+            return Ok(path);
+        }
+        let path = path.canonicalize()?;
+        if !path.starts_with(self.policy.workspace.canonicalize()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only inspection is limited to the task workspace",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn read_file(&self, requested: &str) -> ToolResult {
+        let result = self.resolve_path(requested).and_then(|path| {
+            if self.read_only && !path.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read-only inspection requires a regular file",
+                ));
+            }
+            read_limited(&path, self.policy.max_file_bytes)
+        });
+        let output = match result {
             Ok(text) => text,
             Err(err) => format!("read failed: {err}"),
         };
@@ -149,8 +111,10 @@ impl ToolRunner {
     }
 
     fn list_dir(&self, requested: &str) -> ToolResult {
-        let path = workspace_path(&self.policy.workspace, requested);
-        let output = match list_dir(&path, self.policy.max_output_bytes) {
+        let result = self
+            .resolve_path(requested)
+            .and_then(|path| list_dir(&path, self.policy.max_output_bytes));
+        let output = match result {
             Ok(text) => text,
             Err(err) => format!("list failed: {err}"),
         };
@@ -162,15 +126,13 @@ impl ToolRunner {
     }
 
     fn exec(&self, program: &str, args: &[String]) -> ToolResult {
-        if let Some(output) = self
-            .read_only
-            .then(|| self.read_only_denial(program, args))
-            .flatten()
-        {
+        if self.read_only {
             return ToolResult {
                 name: "exec.run".to_owned(),
                 ok: false,
-                output,
+                output: format!(
+                    "exec denied: {program} is unavailable in a read-only step. Use built-in cat/read or ls/list within the task workspace, or escalate if an external program is needed."
+                ),
             };
         }
         if !self.policy.allows_program(program) {
@@ -338,9 +300,10 @@ mod tests {
             })
         };
 
-        let grep = exec("grep", &["beta", "a.txt"]);
-        assert!(grep.ok, "{}", grep.output);
-        assert!(grep.output.contains("beta"));
+        let list = runner.run_step(&PlanStepKind::ListDir(".".to_owned()));
+        assert!(list.ok && list.output.contains("a.txt"));
+        assert!(!runner.run_step(&PlanStepKind::ListDir("..".to_owned())).ok);
+        assert!(!runner.run_step(&PlanStepKind::ReadFile(".".to_owned())).ok);
         assert!(
             runner
                 .run_step(&PlanStepKind::ReadFile("a.txt".to_owned()))
@@ -349,8 +312,8 @@ mod tests {
         for (program, args) in [
             ("sh", &["-c", "echo x > b.txt"][..]),
             ("python3", &["-c", "print(1)"][..]),
-            ("find", &[".", "-delete"][..]),
-            ("sort", &["--output=b.txt", "a.txt"][..]),
+            ("grep", &["beta", "a.txt"][..]),
+            ("find", &["."][..]),
         ] {
             let result = exec(program, args);
             assert!(

@@ -26,8 +26,7 @@ pub(super) struct Recovery {
     pub(super) round: usize,
     pub(super) action: String,
     pub(super) note: String,
-    /// Set when the interrupted round had no side effects (planning, `what` or
-    /// `why`) and was replayed automatically. Its commands are not blocked later.
+    /// Set when the interrupted round was classified for automatic replay.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) replay_safe: bool,
 }
@@ -48,11 +47,8 @@ pub(crate) struct Journal {
 impl Journal {
     pub(super) fn create(store: &TaskStore, task: &Task) -> io::Result<Self> {
         let mut recovered_commands = BTreeSet::new();
-        for recovery in task
-            .recoveries
-            .iter()
-            .filter(|recovery| !recovery.replay_safe)
-        {
+        // Historical why rounds marked replay-safe could have dispatched external programs.
+        for recovery in &task.recoveries {
             if let Some(attempts) = store.attempts(recovery.round)? {
                 recovered_commands.extend(attempts.into_iter().filter_map(|item| item.external));
             }
