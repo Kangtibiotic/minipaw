@@ -4,7 +4,7 @@
 
 `minipaw` 是一个用于 Debian 类受限系统的微型 Rust 命令行 agent。它把一个本地小模型（**primary**）和一个可选的远端大模型（**advisor**）组合起来：每条用户输入先被分类为三种意图之一，再走一个短的工具调用循环给出答案。在学习态下还会让未被选中的那一侧并行跑一份 **shadow**，记录两边的分歧，用于自动微调系统提示。
 
-默认构建只依赖 Rust 标准库。在能换回明显的体积或可靠性收益时，允许使用 C / C++ / 汇编（例如 SQLite、rustls）。不引入 Python、JavaScript、JVM、Ruby 这类运行时。
+默认构建生成 Rust 可执行文件，SQLite 是可选的原生依赖。运行 minipaw 本身无需额外的语言运行时。
 
 ## 快速开始
 
@@ -67,6 +67,35 @@ minipaw task new "2 加 2 等于几？"
 
 Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，把它的回复解析为一条 directive；可以向对应 class 的提示文件追加一条编号规则（每个 class 上限 24 条）。
 
+## Primary 长程任务
+
+`task long` 接收一份 JSON 规格。Primary 生成子任务依赖图，逐次用 MiniHow 执行就绪子任务。每轮保存状态、工具结果和产物路径。产物就绪后，运行时执行用户指定的独立检查。验收失败会把缺项反馈给后续子任务，必要时新增修复子任务。
+
+```json
+{
+  "goal": "阅读 inputs 目录，生成一份包含主要发现的 report.md。",
+  "constraints": ["保留原始文件，在当前工作目录写入报告。"],
+  "workdir": ".",
+  "checks": [
+    {"kind": "file", "path": "report.md", "contains": "# 主要发现"}
+  ],
+  "triggers": {"data_ready": {"kind": "event"}},
+  "budget": {"rounds": 24, "model_calls": 96, "tool_calls": 96, "seconds": 86400}
+}
+```
+
+```sh
+minipaw task long start report task.json --watch
+minipaw task long show report
+minipaw task long signal report data_ready
+minipaw task long evidence report 2
+```
+
+- `workdir` 相对 `MINIPAW_WORKSPACE`，默认 `.`。可用 `{"kind":"command","program":"python3","args":["check.py"]}` 添加用户提供的验收程序，以退出码 0 判定通过。命令沿用本地工具权限。相对工作目录用于解析产物和设置命令工作目录，工具进程仍具有系统账户的权限。
+- Primary 只能等待规格声明的触发条件，其他就绪子任务可继续推进。除外部事件外，还可声明 `{"kind":"time","unix_seconds":1796100000}`。带 `--watch` 的进程会轮询唤醒条件。省略此参数时遇到等待会退出，可用 `task long run <id> --watch` 续跑。
+- 长程状态位于 `<workspace>/memory/long-tasks/<id>/`。新一轮从目标、约束、子任务进度和证据索引重建提示。MiniHow 保留近期工具交互和旧交互摘要，可按轮次回读工具结果。若进程在工具操作所在轮次中断，先检查工作目录和证据，再用 `task long retry <id>` 继续。已预留的预算仍计入消耗。
+- 预算可省略，默认值与示例相同。总时限包含等待，运行时在模型调用和工具操作前检查时限，已发出的调用也受各自的超时控制。构建需要 Rust 1.89 或更新版本。
+
 ## 配置
 
 运行时 workspace 是 `~/.minipaw/`（可用 `MINIPAW_WORKSPACE` 或 `MINIPAW_HOME` 覆盖）。它**不属于**源码树。
@@ -79,7 +108,7 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
     "primary": {
       "provider": "llamacpp",
       "url": "http://localhost:8080/v1",
-      "model": "qwen9b"
+      "model": "Qwen/Qwen3.8-27B"
     },
     "advisor": {
       "provider": "deepseek",
@@ -91,7 +120,7 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
 }
 ```
 
-支持的 provider：`llamacpp`（任意 OpenAI 兼容本地服务）、`deepseek`、offline。
+支持的 provider 有 `llamacpp`、`openai` 和 `deepseek`。已有端点若提供 27B，可用 `minipaw config set --model Qwen/Qwen3.8-27B` 更新已安装的 primary 配置。
 
 ### 环境变量
 
@@ -104,7 +133,7 @@ Training / trial 检测到分歧时，会用 `adjust-meta` 模板问 advisor，�
 | `MINIPAW_EXEC_ALLOWLIST`  | 允许执行的命令名列表（逗号分隔）                       |
 | `MINIPAW_TELEGRAM_TOKEN`  | Bot token（覆盖配置文件）                              |
 | `MINIPAW_TELEGRAM_CHATS`  | 允许的 chat id 列表（逗号分隔）                        |
-| `MINIPAW_LLM_PROVIDER/URL/MODEL/API_KEY` | 用环境变量覆盖 primary 配置             |
+| `MINIPAW_LLM_PROVIDER/URL/MODEL/API_KEY` | 配置文件未设置 primary 时的备选配置             |
 | `MINIPAW_MAX_SESSION_STEPS` | EXEC/DONE 循环步数上限                              |
 
 ### Feature flags

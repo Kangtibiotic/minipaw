@@ -2,14 +2,15 @@ use crate::adjustments::{
     apply_training, parse_directive, write_proposal, AdjustmentDirective,
 };
 use crate::advisor::{compare, DivergenceRecord, DivergenceVerdict};
+use crate::channels::exec_agent::parse_exec_command;
 use crate::channels::AgentHandler;
 use crate::llm::{ChatMessage, LlmClient};
-use crate::memory::MemoryStore;
+use crate::memory::{compact_tool_context, MemoryStore};
 use crate::planner::classify_message;
 use crate::prompts::PromptStore;
 use crate::skills::SkillRegistry;
 use crate::tools::ToolRunner;
-use crate::types::{AdvisorMode, AgentChoice, MessageClass, TaskId, TaskStatus};
+use crate::types::{now_epoch_secs, AdvisorMode, AgentChoice, MessageClass, TaskId, TaskStatus, ToolResult};
 
 const DEFAULT_MAX_SESSION_STEPS: usize = 16;
 
@@ -50,7 +51,7 @@ pub struct SessionReport {
 
 /// Single EXEC step record collected during a minihow session — used by the
 /// rubric module to score training runs without parsing stdout.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExecRecord {
     pub cmd: String,
     pub ok: bool,
@@ -75,6 +76,14 @@ impl SessionTrace {
             execs: Vec::new(),
         }
     }
+}
+
+pub(crate) struct MiniHowLimits<'a> {
+    pub(crate) tools: &'a ToolRunner,
+    pub(crate) evidence_dir: &'a std::path::Path,
+    pub(crate) model_calls: usize,
+    pub(crate) tool_calls: usize,
+    pub(crate) deadline: u64,
 }
 
 pub struct MiniCore {
@@ -529,7 +538,7 @@ impl MiniCore {
     fn run_session_with_subclass(
         &mut self,
         task_id: TaskId,
-        input: &str,
+        _input: &str,
         context: &str,
         class: MessageClass,
         llm: &mut dyn LlmClient,
@@ -538,7 +547,7 @@ impl MiniCore {
     ) -> SessionTrace {
         match class {
             MessageClass::MiniHow => {
-                self.run_minihow(task_id, input, context, llm, record_memory, subclass)
+                self.run_minihow(task_id, context, llm, record_memory, subclass)
             }
             MessageClass::MiniWhy => self.run_miniwhy(task_id, context, llm, record_memory),
             MessageClass::MiniWhat => self.run_miniwhat(task_id, context, llm, record_memory),
@@ -549,15 +558,39 @@ impl MiniCore {
     fn run_minihow(
         &mut self,
         task_id: TaskId,
-        input: &str,
         context: &str,
         llm: &mut dyn LlmClient,
         record_memory: bool,
         subclass: Option<&str>,
     ) -> SessionTrace {
-        let workspace = self.tools.policy().workspace.display().to_string();
+        let system = self.minihow_system(&self.tools, subclass);
+        let record = record_memory.then_some(task_id);
+        self.minihow_loop(context, &system, llm, record, None).0
+    }
+
+    pub(crate) fn task_tools(&self, workdir: &std::path::Path) -> ToolRunner {
+        let mut policy = self.tools.policy().clone();
+        policy.workspace = workdir.to_owned();
+        ToolRunner::new(policy)
+    }
+
+    pub(crate) fn run_primary_step(
+        &mut self,
+        context: &str,
+        limits: MiniHowLimits<'_>,
+    ) -> (SessionTrace, bool) {
+        let mut system = self.minihow_system(limits.tools, None);
+        system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
+        let mut llm = std::mem::replace(&mut self.llm, Box::new(crate::llm::OfflineLlm));
+        let outcome = self.minihow_loop(context, &system, llm.as_mut(), None, Some(limits));
+        self.llm = llm;
+        outcome
+    }
+
+    fn minihow_system(&self, tools: &ToolRunner, subclass: Option<&str>) -> String {
+        let workspace = tools.policy().workspace.display().to_string();
         let skills_index = self.skills.index_text();
-        let system = self.prompts.render_with_subclass(
+        self.prompts.render_with_subclass(
             MessageClass::MiniHow,
             subclass,
             &[
@@ -566,83 +599,100 @@ impl MiniCore {
                 ("workspace", &workspace),
                 ("skills", &skills_index),
             ],
-        );
+        )
+    }
 
-        // The first user message carries session context (prior turns) if present,
-        // otherwise just the current input.
-        let first_user = if context != input {
-            context.to_owned()
-        } else {
-            input.to_owned()
-        };
-
+    fn minihow_loop(
+        &mut self,
+        first_user: &str,
+        system: &str,
+        llm: &mut dyn LlmClient,
+        record: Option<TaskId>,
+        limits: Option<MiniHowLimits<'_>>,
+    ) -> (SessionTrace, bool) {
         let mut messages = vec![ChatMessage::user(first_user)];
+        let mut earlier = std::collections::VecDeque::new();
         let mut steps = 0;
         let mut last_cmd: Option<String> = None;
         let mut last_result: Option<String> = None;
         let mut execs: Vec<ExecRecord> = Vec::new();
-        let max_steps = max_session_steps();
+        let max_steps = limits.as_ref().map_or_else(max_session_steps, |limits| {
+            limits.model_calls.min(max_session_steps())
+        });
+        let strict = limits.is_some();
 
         // Stdout label. Shadow runs use a different prefix so an external
         // evaluator's `^minihow step=` regex doesn't accidentally count
         // shadow's tool calls toward the executor's score (the executor is
         // the only run whose transcript should drive verdicts).
-        let tag = if record_memory { "minihow" } else { "shadow" };
+        let tag = if strict {
+            "primary-step"
+        } else if record.is_some() {
+            "minihow"
+        } else {
+            "shadow"
+        };
+        let task = record.map(|id| format!(" task={id}")).unwrap_or_default();
 
         for _ in 0..max_steps {
+            if limits.as_ref().is_some_and(|limit| now_epoch_secs() >= limit.deadline) {
+                break;
+            }
             steps += 1;
-            let response = llm.chat(&system, &messages);
+            let response = if strict {
+                match llm.try_chat(system, &messages) {
+                    Ok(response) => response,
+                    Err(err) => return (SessionTrace { output: err, steps, execs }, false),
+                }
+            } else {
+                llm.chat(system, &messages)
+            };
 
             // Collect every EXEC: / DONE: directive in order — scan the full
             // response so a model that preambles or batches multiple commands
             // in a single turn still has all its directives honored. An EXEC:
-            // command is allowed to span multiple lines when its quoting is
-            // unbalanced on the first line (e.g. `EXEC: python3 -c "` followed
-            // by a multi-line script); the parser keeps appending lines until
-            // the quote balances or another directive is encountered.
+            // command can include a quoted script or a shell here-document.
             let directives = collect_directives(&response);
 
             if directives.is_empty() {
                 // Free-form response — treat as the final answer.
                 let output = response.trim().to_owned();
-                println!("{tag} free-form task={task_id} steps={steps}");
+                println!("{tag} free-form{task} steps={steps}");
                 messages.push(ChatMessage::assistant(response));
-                if record_memory {
+                if let Some(task_id) = record {
                     self.memory.append_message(task_id, "advisor", &output);
                 }
-                return SessionTrace { output, steps, execs };
+                return (SessionTrace { output, steps, execs }, false);
             }
 
             // Execute every EXEC in order until the first DONE (which terminates).
             let mut combined = String::new();
 
-            for d in &directives {
-                if d.starts_with("DONE:") {
-                    let output = match response.find("DONE:") {
-                        Some(pos) => response[pos + "DONE:".len()..].trim().to_owned(),
-                        None => d["DONE:".len()..].trim().to_owned(),
-                    };
-                    println!("{tag} done task={task_id} steps={steps}");
-                    messages.push(ChatMessage::assistant(response.clone()));
-                    if record_memory {
-                        self.memory.append_message(task_id, "advisor", &output);
+            for directive in directives {
+                let cmd = match directive {
+                    Directive::Done(output) => {
+                        if strict && !combined.is_empty() {
+                            break;
+                        }
+                        println!("{tag} done{task} steps={steps}");
+                        if let Some(task_id) = record {
+                            self.memory.append_message(task_id, "advisor", output);
+                        }
+                        return (SessionTrace { output: output.to_owned(), steps, execs }, true);
                     }
-                    return SessionTrace { output, steps, execs };
-                }
-
-                let Some(cmd) = d.strip_prefix("EXEC:") else { continue };
-                let cmd = cmd.trim();
+                    Directive::Exec(ref cmd) => cmd.trim(),
+                };
 
                 // Loop detection: identical to the most recent dispatched command.
                 if last_cmd.as_deref() == Some(cmd) {
                     if let Some(result) = last_result.clone() {
-                        if combined.is_empty() {
+                        if combined.is_empty() && !strict {
                             // Nothing executed this turn yet — return cached result.
                             let output = result.trim().to_owned();
-                            if record_memory {
+                            if let Some(task_id) = record {
                                 self.memory.append_message(task_id, "advisor", &output);
                             }
-                            return SessionTrace { output, steps, execs };
+                            return (SessionTrace { output, steps, execs }, false);
                         }
                         // Otherwise fold the cached result into the combined feedback
                         // and stop executing further directives this turn so the LLM
@@ -655,8 +705,30 @@ impl MiniCore {
                     }
                 }
 
-                let result = self.dispatch_exec(cmd);
-                let ok = !result.starts_with("error:");
+                let (ok, result) = if let Some(limits) = &limits {
+                    if now_epoch_secs() >= limits.deadline {
+                        let output = "Deadline reached before tool execution".to_owned();
+                        return (SessionTrace { output, steps, execs }, false);
+                    }
+                    if execs.len() >= limits.tool_calls {
+                        combined.push_str("Tool budget for this round reached. Use the observations to submit your result.\n");
+                        break;
+                    }
+                    if let Some(request) = cmd.strip_prefix("evidence ") {
+                        match crate::long_task::evidence_excerpt(limits.evidence_dir, request, &execs) {
+                            Ok(output) => (true, output),
+                            Err(err) => (false, err.to_string()),
+                        }
+                    } else {
+                        let resolved = self.resolve_skill_invocation(cmd);
+                        let step = parse_exec_command(resolved.as_deref().unwrap_or(cmd));
+                        let ToolResult { ok, output, .. } = limits.tools.run_step(&step);
+                        (ok, output)
+                    }
+                } else {
+                    let result = self.dispatch_exec(cmd);
+                    (!result.starts_with("error:"), result)
+                };
                 execs.push(ExecRecord {
                     cmd: cmd.to_owned(),
                     ok,
@@ -666,19 +738,19 @@ impl MiniCore {
                 while preview_end > 0 && !result.is_char_boundary(preview_end) {
                     preview_end -= 1;
                 }
-                if record_memory {
+                if record.is_some() {
                     println!(
                         "{tag} step={steps} exec={cmd:?} ok={} out={:?}",
                         ok,
                         &result[..preview_end]
                     );
-                } else {
+                } else if !strict {
                     // Shadow runs: omit out= to avoid substring-pollution into
                     // an evaluator's must_in_exec scan. cmd is still useful for debug.
                     println!("{tag} step={steps} exec={cmd:?} ok={}", ok);
                 }
 
-                if record_memory {
+                if let Some(task_id) = record {
                     self.memory.append_message(
                         task_id,
                         "exec",
@@ -686,7 +758,14 @@ impl MiniCore {
                     );
                 }
 
-                combined.push_str(&format!("Result of `{cmd}`:\n{result}\n\n"));
+                if strict {
+                    combined.push_str(&format!(
+                        "Tool {} result of `{cmd}` (ok={ok}):\n{result}\n\n",
+                        execs.len()
+                    ));
+                } else {
+                    combined.push_str(&format!("Result of `{cmd}`:\n{result}\n\n"));
+                }
 
                 last_cmd = Some(cmd.to_owned());
                 last_result = Some(result);
@@ -695,21 +774,24 @@ impl MiniCore {
             if combined.is_empty() {
                 // Directives were present but none was a real EXEC (e.g. malformed).
                 let output = response.trim().to_owned();
-                println!("{tag} no-exec task={task_id} steps={steps}");
+                println!("{tag} no-exec{task} steps={steps}");
                 messages.push(ChatMessage::assistant(response));
-                if record_memory {
+                if let Some(task_id) = record {
                     self.memory.append_message(task_id, "advisor", &output);
                 }
-                return SessionTrace { output, steps, execs };
+                return (SessionTrace { output, steps, execs }, false);
             }
 
             messages.push(ChatMessage::assistant(response));
             messages.push(ChatMessage::user(combined.trim_end().to_owned()));
+            if strict {
+                compact_tool_context(first_user, &mut messages, &mut earlier);
+            }
         }
 
-        eprintln!("{tag} step-limit task={task_id}");
+        eprintln!("{tag} step-limit{task}");
         let output = format!("Session reached step limit ({max_steps}).");
-        SessionTrace { output, steps, execs }
+        (SessionTrace { output, steps, execs }, false)
     }
 
     // MiniWhy: analysis task — LLM reasons, may request memory data via DATA: directive.
@@ -863,50 +945,124 @@ impl MiniCore {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Directive<'a> {
+    Exec(String),
+    Done(&'a str),
+}
+
 /// Collect EXEC: / DONE: directives from an LLM response in document order.
 /// An EXEC: directive may span multiple lines when its first line has
 /// unbalanced quotes — typical when the model writes
 ///
-///     EXEC: python3 -c "
-///     import sys
-///     ...
-///     "
+/// ```text
+/// EXEC: python3 -c "
+/// import sys
+/// ...
+/// "
+/// ```
 ///
 /// The collector keeps appending subsequent lines (joined by '\n') until the
-/// quoting balances or another directive line is reached. DONE: never spans
-/// multiple lines (everything after DONE: is the final answer payload).
-fn collect_directives(response: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let lines: Vec<&str> = response.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        if trimmed.starts_with("DONE:") {
-            out.push(trimmed.trim_end().to_owned());
-            i += 1;
-            continue;
+/// quoting balances or another directive line is reached. A single shell
+/// here-document is read through its delimiter, including literal directive lines.
+fn collect_directives(response: &str) -> Vec<Directive<'_>> {
+    let mut directives = Vec::new();
+    let mut rest = response;
+    while !rest.is_empty() {
+        let (line, next) = split_line(rest);
+        if let Some(done) = rest.trim_start().strip_prefix("DONE:") {
+            directives.push(Directive::Done(done.trim()));
+            break;
         }
-        if trimmed.starts_with("EXEC:") {
-            // Re-take the substring without trimming the leading EXEC: so quote
-            // counting starts from the actual command body.
-            let mut buf = trimmed.to_owned();
-            let body_start = "EXEC:".len();
-            i += 1;
-            while quote_balance(&buf[body_start..]) != 0 && i < lines.len() {
-                let next_trimmed = lines[i].trim_start();
-                if next_trimmed.starts_with("EXEC:") || next_trimmed.starts_with("DONE:") {
+        rest = next;
+        let Some(command) = line.trim_start().strip_prefix("EXEC:") else {
+            continue;
+        };
+        let mut buf = command.to_owned();
+        if let Some((delimiter, strip_tabs)) = heredoc_delimiter(command) {
+            while !rest.is_empty() {
+                let (body, next) = split_line(rest);
+                rest = next;
+                buf.push('\n');
+                buf.push_str(body);
+                let end = if strip_tabs { body.trim_start_matches('\t') } else { body };
+                if end == delimiter {
+                    directives.push(Directive::Exec(buf));
                     break;
                 }
-                buf.push('\n');
-                buf.push_str(lines[i]);
-                i += 1;
             }
-            out.push(buf);
             continue;
         }
-        i += 1;
+        while quote_balance(&buf) != 0 && !rest.is_empty() {
+            let (body, next) = split_line(rest);
+            let trimmed = body.trim_start();
+            if trimmed.starts_with("EXEC:") || trimmed.starts_with("DONE:") {
+                break;
+            }
+            rest = next;
+            buf.push('\n');
+            buf.push_str(body);
+        }
+        directives.push(Directive::Exec(buf));
     }
-    out
+    directives
+}
+
+fn split_line(text: &str) -> (&str, &str) {
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    (line.strip_suffix('\r').unwrap_or(line), rest)
+}
+
+fn heredoc_delimiter(command: &str) -> Option<(&str, bool)> {
+    let mut chars = command.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '\'' | '"' => {
+                while let Some((_, quoted)) = chars.next() {
+                    if quoted == ch {
+                        break;
+                    }
+                    if ch == '"' && quoted == '\\' {
+                        chars.next();
+                    }
+                }
+            }
+            '<' if chars.next_if(|(_, next)| *next == '<').is_some() => {
+                if chars.next_if(|(_, next)| *next == '<').is_some() {
+                    continue;
+                }
+                let strip_tabs = chars.next_if(|(_, next)| *next == '-').is_some();
+                let (start, _) = chars.peek().copied()?;
+                let word = command[start..].trim_start();
+                let delimiter = if let Some(quote) = word.chars().next().filter(|ch| matches!(ch, '\'' | '"')) {
+                    word[1..].split_once(quote)?.0
+                } else {
+                    word.split(|ch: char| ch.is_whitespace() || "|&;<>".contains(ch)).next()?
+                };
+                return (!delimiter.is_empty()).then_some((delimiter, strip_tabs));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn reads_heredoc_through_its_delimiter() {
+    let response = "EXEC: cat <<- 'PY' > report.py\n\tDONE: literal text\n\tPY\nDONE: finished";
+    assert_eq!(
+        collect_directives(response),
+        [
+            Directive::Exec(" cat <<- 'PY' > report.py\n\tDONE: literal text\n\tPY".to_owned()),
+            Directive::Done("finished"),
+        ]
+    );
+    assert!(collect_directives("EXEC: cat <<'END'\nmissing delimiter").is_empty());
+    assert_eq!(heredoc_delimiter(r#"python3 -c "print('<<nested')""#), None);
 }
 
 /// Track unbalanced quote state ignoring backslash-escaped quote chars.

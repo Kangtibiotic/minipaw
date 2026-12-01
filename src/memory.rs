@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::llm::ChatMessage;
 use crate::types::{now_epoch_secs, Task, TaskId, TaskStatus, ToolResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,13 +263,13 @@ impl MemoryStore for InMemoryStore {
     }
 
     fn task_context(&self, task_id: TaskId, max_bytes: usize) -> String {
-        let parts: Vec<String> = self
-            .messages
-            .iter()
-            .filter(|m| m.task_id == task_id)
-            .map(|m| format!("{}: {}", m.role, m.body))
-            .collect();
-        cap_bytes(&parts.join("\n"), max_bytes)
+        let mut context = RecentContext::new(max_bytes);
+        for message in self.messages.iter().rev().filter(|m| m.task_id == task_id) {
+            if !context.push(&message.role, &message.body) {
+                break;
+            }
+        }
+        context.render()
     }
 
     fn memory_detail(&self, id: &str, max_bytes: usize) -> Option<MemoryDetail> {
@@ -326,6 +327,92 @@ impl MemoryStore for InMemoryStore {
 
         None
     }
+}
+
+/// Keep recent records in order. Older messages remain available through memory lookup.
+struct RecentContext {
+    max_bytes: usize,
+    bytes: usize,
+    parts: VecDeque<String>,
+}
+
+impl RecentContext {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, bytes: 0, parts: VecDeque::new() }
+    }
+
+    fn push(&mut self, role: &str, body: &str) -> bool {
+        let budget = if self.max_bytes < 128 {
+            self.max_bytes
+        } else {
+            (self.max_bytes - 1) / 2
+        };
+        let header = format!("{role}: ");
+        let part = if header.len() < budget {
+            format!("{header}{}", clipped(body, budget - header.len()))
+        } else {
+            clipped(&header, budget)
+        };
+        let extra = part.len() + usize::from(!self.parts.is_empty());
+        if self.bytes + extra > self.max_bytes || part.is_empty() {
+            return false;
+        }
+        self.bytes += extra;
+        self.parts.push_front(part);
+        true
+    }
+
+    fn render(self) -> String {
+        self.parts.into_iter().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Maintain the task prompt, two recent action/observation pairs, and a
+/// bounded digest of older pairs. The caller retains the tool receipts.
+pub(crate) fn compact_tool_context(
+    task_prompt: &str,
+    messages: &mut Vec<ChatMessage>,
+    earlier: &mut VecDeque<String>,
+) {
+    const RECENT_PAIRS: usize = 2;
+    const DIGEST_PAIRS: usize = 6;
+    let end = messages.len();
+    messages[end - 2].content = clipped(&messages[end - 2].content, 2_048);
+    messages[end - 1].content = clipped(&messages[end - 1].content, 6_144);
+    if end <= 1 + 2 * RECENT_PAIRS {
+        return;
+    }
+
+    let mut oldest = messages.drain(1..3);
+    let action = oldest.next().unwrap();
+    let observation = oldest.next().unwrap();
+    drop(oldest);
+    earlier.push_back(format!(
+        "{}\n{}",
+        clipped(&action.content, 256),
+        clipped(&observation.content, 384)
+    ));
+    if earlier.len() > DIGEST_PAIRS {
+        earlier.pop_front();
+    }
+    let digest = earlier.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+    messages[0].content = format!("{task_prompt}\n\nEarlier tool exchanges (excerpts):\n{digest}");
+}
+
+/// Preserve UTF-8 and include the omission marker within the byte budget.
+pub(crate) fn clipped(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    const MARKER: &str = "…";
+    let mut end = budget.saturating_sub(MARKER.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if budget < MARKER.len() {
+        return text[..end].to_owned();
+    }
+    format!("{}{MARKER}", &text[..end])
 }
 
 fn relevance(query: &str, text: &str) -> u16 {
@@ -407,7 +494,7 @@ pub mod sqlite {
     use std::ptr;
 
     use crate::memory::{
-        cap_bytes, cap_chars, relevance, MemoryDetail, MemoryIndexEntry, MemoryStore,
+        cap_bytes, cap_chars, relevance, MemoryDetail, MemoryIndexEntry, MemoryStore, RecentContext,
     };
     use crate::types::{now_epoch_secs, Task, TaskId, TaskStatus, ToolResult};
 
@@ -861,43 +948,28 @@ pub mod sqlite {
         }
 
         fn task_context(&self, task_id: TaskId, max_bytes: usize) -> String {
-            let rows = self.query_message_rows(task_id);
-            let text = rows
-                .into_iter()
-                .map(|(role, body)| format!("{role}: {body}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            cap_bytes(&text, max_bytes)
-        }
-    }
-
-    impl SqliteStore {
-        fn query_message_rows(&self, task_id: TaskId) -> Vec<(String, String)> {
             let sql = format!(
-                "SELECT role, body FROM messages WHERE task_id={} ORDER BY id ASC",
+                "SELECT role, body FROM messages WHERE task_id={} ORDER BY id DESC",
                 task_id.0
             );
             let Ok(cstring) = CString::new(sql) else {
-                return Vec::new();
+                return String::new();
             };
             let mut stmt = ptr::null_mut();
-            let rc = unsafe {
-                sqlite3_prepare_v2(self.db, cstring.as_ptr(), -1, &mut stmt, ptr::null_mut())
-            };
+            let rc = unsafe { sqlite3_prepare_v2(self.db, cstring.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
             if rc != SQLITE_OK {
-                return Vec::new();
+                return String::new();
             }
-            let mut rows = Vec::new();
-            loop {
-                if unsafe { sqlite3_step(stmt) } != SQLITE_ROW {
-                    break;
-                }
+            let mut context = RecentContext::new(max_bytes);
+            while unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
                 let role = column_text(stmt, 0).unwrap_or_default();
                 let body = column_text(stmt, 1).unwrap_or_default();
-                rows.push((role, body));
+                if !context.push(&role, &body) {
+                    break;
+                }
             }
             unsafe { sqlite3_finalize(stmt) };
-            rows
+            context.render()
         }
     }
 

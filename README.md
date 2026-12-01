@@ -4,7 +4,7 @@
 
 `minipaw` is a tiny Rust command-line agent for constrained Debian-based systems. It pairs a small local LLM (the **primary**) with an optional large remote LLM (the **advisor**), classifies every incoming message into one of three intents, and runs a short tool-calling loop to answer it. In learning modes the unselected model is also run as a **shadow** so divergences can be logged and used to auto-refine prompts.
 
-The default build is std-only Rust. Native C / C++ / asm are allowed where they pay for themselves (e.g. SQLite, rustls). Python, JS, JVM, Ruby runtimes are out of scope.
+The default build produces a Rust executable. SQLite is an optional native dependency. No additional language runtime is required by minipaw.
 
 ## Quick start
 
@@ -67,6 +67,35 @@ Configure two LLM endpoints. The advisor is optional; without it everything rout
 
 When training/trial detects a divergence, `adjust-meta` is rendered against the advisor; the parsed directive can append a numbered rule to the relevant class prompt (capped at 24 per class).
 
+## Long-horizon primary tasks
+
+`task long` takes a JSON goal, constraints, and independent acceptance checks. The primary plans a dependency graph and runs ready steps through MiniHow. The runtime persists each round and can run final checks as soon as the deliverables are ready. Failed checks guide the remaining steps or create a repair step.
+
+```json
+{
+  "goal": "Read inputs and write a findings report.",
+  "constraints": ["Preserve the original inputs."],
+  "workdir": ".",
+  "checks": [
+    {"kind": "file", "path": "report.md", "contains": "# Findings"}
+  ],
+  "triggers": {"data_ready": {"kind": "event"}},
+  "budget": {"rounds": 24, "model_calls": 96, "tool_calls": 96, "seconds": 86400}
+}
+```
+
+```sh
+minipaw task long start report task.json --watch
+minipaw task long show report
+minipaw task long signal report data_ready
+minipaw task long evidence report 2
+```
+
+- `workdir` is relative to the runtime workspace and defaults to `.`. You can supply a verifier as `{"kind":"command","program":"python3","args":["check.py"]}`. It runs with the local tool policy and passes on exit code 0. Tool processes operate with the privileges of the system account.
+- Steps can wait for declared events or a UTC trigger such as `{"kind":"time","unix_seconds":1796100000}`. `--watch` polls until a trigger is ready. A run without `--watch` exits on waiting and can resume via `task long run <id> --watch`.
+- Task checkpoints and round evidence live under `<workspace>/memory/long-tasks/<id>/`. Later rounds reconstruct context from the goal and saved progress. MiniHow keeps recent tool exchanges and a digest, with paged access to tool receipts. Inspect the workspace before using `task long retry <id>` after a worker is interrupted mid-round. Reserved budget for that round remains charged.
+- The example shows the default budgets. The wall-clock budget includes waits. In-flight requests and tools have their own timeouts. Building requires Rust 1.89 or newer.
+
 ## Configuration
 
 The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE` or `MINIPAW_HOME`). It is **not** part of the source tree.
@@ -79,7 +108,7 @@ The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE` or `MI
     "primary": {
       "provider": "llamacpp",
       "url": "http://localhost:8080/v1",
-      "model": "qwen9b"
+      "model": "Qwen/Qwen3.8-27B"
     },
     "advisor": {
       "provider": "deepseek",
@@ -91,7 +120,7 @@ The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE` or `MI
 }
 ```
 
-Supported providers: `llamacpp` (any OpenAI-compatible local server), `deepseek`, and offline.
+Supported providers are `llamacpp`, `openai`, and `deepseek`. To switch an existing installation whose endpoint serves the 27B model, run `minipaw config set --model Qwen/Qwen3.8-27B`.
 
 ### Environment variables
 
@@ -104,7 +133,7 @@ Supported providers: `llamacpp` (any OpenAI-compatible local server), `deepseek`
 | `MINIPAW_EXEC_ALLOWLIST`  | Comma list of permitted command names                  |
 | `MINIPAW_TELEGRAM_TOKEN`  | Bot token (overrides config)                           |
 | `MINIPAW_TELEGRAM_CHATS`  | Comma list of allowed chat IDs                         |
-| `MINIPAW_LLM_PROVIDER/URL/MODEL/API_KEY` | Override primary config from env        |
+| `MINIPAW_LLM_PROVIDER/URL/MODEL/API_KEY` | Fallback when the config file has no primary        |
 | `MINIPAW_MAX_SESSION_STEPS` | Cap EXEC/DONE loop length (default modest)           |
 
 ### Feature flags

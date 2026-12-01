@@ -16,7 +16,7 @@ use crate::adjustments::{
 use crate::config::{
     clear_advisor, default_workspace, pair_telegram_chat, read_file_config, unpair_telegram_chat,
     write_advisor_agent, write_advisor_mode, write_advisor_route, write_primary_config,
-    write_telegram_config, AgentConfig,
+    write_telegram_config, AgentConfig, DEFAULT_PRIMARY_MODEL,
 };
 use crate::llm::{LlamaCppClient, LlmClient, OfflineLlm};
 use crate::prompts::PromptStore;
@@ -214,6 +214,7 @@ impl App {
 
     fn task(&mut self, args: &[String]) -> io::Result<i32> {
         match args.first().map(String::as_str) {
+            Some("long") => crate::long_task::run_cli(&mut self.core, &self.workspace, &args[1..]),
             Some("new") => {
                 let mut subclass: Option<String> = None;
                 let mut text_parts: Vec<String> = Vec::new();
@@ -273,7 +274,7 @@ impl App {
                 Ok(0)
             }
             _ => {
-                eprintln!("usage: minipaw task new <text> | task list | task show <id>");
+                eprintln!("usage: minipaw task new <text> | task list | task show <id> | task long ...");
                 Ok(2)
             }
         }
@@ -649,7 +650,7 @@ impl App {
             .map(|c| c.url.clone())
             .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_owned());
         let mut model =
-            current.map(|c| c.model.clone()).unwrap_or_else(|| "local-model".to_owned());
+            current.map(|c| c.model.clone()).unwrap_or_else(|| DEFAULT_PRIMARY_MODEL.to_owned());
         let mut api_key: Option<String> = current.and_then(|c| c.api_key.clone());
         let mut clear_key = false;
 
@@ -1108,7 +1109,7 @@ impl App {
             });
         let model_default = current
             .map(|llm| llm.model.as_str())
-            .unwrap_or(if provider_str == "deepseek" { "deepseek-chat" } else { "local-model" });
+            .unwrap_or(if provider_str == "deepseek" { "deepseek-chat" } else { DEFAULT_PRIMARY_MODEL });
         let url = prompt_default("model url", url_default)?;
         let model = prompt_default("model name", model_default)?;
         let api_key = if matches!(provider_str, "deepseek" | "openai") {

@@ -23,6 +23,11 @@ pub trait LlmClient {
     /// Multi-turn chat with an explicit system prompt and message history.
     fn chat(&mut self, system: &str, messages: &[ChatMessage]) -> String;
 
+    /// A fallible completion for callers that persist execution state.
+    fn try_chat(&mut self, system: &str, messages: &[ChatMessage]) -> Result<String, String> {
+        Ok(self.chat(system, messages))
+    }
+
     /// Single-turn convenience: wraps `chat` with one user message.
     fn next_step(&mut self, prompt: &str) -> String {
         self.chat(
@@ -36,6 +41,10 @@ pub trait LlmClient {
 pub struct OfflineLlm;
 
 impl LlmClient for OfflineLlm {
+    fn try_chat(&mut self, _system: &str, _messages: &[ChatMessage]) -> Result<String, String> {
+        Err("No primary LLM provider is configured".to_owned())
+    }
+
     fn chat(&mut self, _system: &str, messages: &[ChatMessage]) -> String {
         let last = messages.last().map(|m| m.content.as_str()).unwrap_or("");
         format!(
@@ -79,12 +88,19 @@ impl LlamaCppClient {
         &self.model
     }
 
-    fn complete_chat(&self, system: &str, messages: &[ChatMessage]) -> Result<String, String> {
+    fn complete_chat(
+        &self,
+        system: &str,
+        messages: &[ChatMessage],
+        output_limit: Option<usize>,
+    ) -> Result<String, String> {
         let (temperature, max_tokens, thinking_flag) = if self.thinking {
             ("1.0", 16384, "true")
         } else {
             ("0.2", 32768, "false")
         };
+
+        let max_tokens = output_limit.map_or(max_tokens, |limit| max_tokens.min(limit));
 
         // Build the messages JSON array.
         let mut msg_array = String::from("[");
@@ -109,36 +125,47 @@ impl LlamaCppClient {
         }
         msg_array.push(']');
 
+        let thinking_options = if self.endpoint.host.eq_ignore_ascii_case("api.siliconflow.cn") {
+            format!("\"enable_thinking\":{thinking_flag}")
+        } else {
+            format!("\"chat_template_kwargs\":{{\"enable_thinking\":{thinking_flag}}}")
+        };
         let body = format!(
-            "{{\"model\":\"{}\",\"messages\":{msg_array},\"max_tokens\":{max_tokens},\"temperature\":{temperature},\"chat_template_kwargs\":{{\"enable_thinking\":{thinking_flag}}}}}",
+            "{{\"model\":\"{}\",\"messages\":{msg_array},\"max_tokens\":{max_tokens},\"temperature\":{temperature},{thinking_options}}}",
             json_escape(&self.model)
         );
 
-        let last_content = messages.last().map(|m| m.content.as_str()).unwrap_or("");
-        let preview = last_content.replace('\n', "↵");
-        println!(
-            "llm >> ({} msgs, {} chars) {}",
-            messages.len() + usize::from(!system.is_empty()),
-            last_content.len(),
-            char_boundary_truncate(&preview, 300)
-        );
+        if output_limit.is_none() {
+            let last_content = messages.last().map(|m| m.content.as_str()).unwrap_or("");
+            let preview = last_content.replace('\n', "↵");
+            println!(
+                "llm >> ({} msgs, {} chars) {}",
+                messages.len() + usize::from(!system.is_empty()),
+                last_content.len(),
+                char_boundary_truncate(&preview, 300)
+            );
+        }
 
         let response = self.post("/chat/completions", &body)?;
-        let resp_preview = response.replace('\n', "↵");
-        println!(
-            "llm << raw ({} chars) {}",
-            response.len(),
-            char_boundary_truncate(&resp_preview, 500)
-        );
+        if output_limit.is_none() {
+            let resp_preview = response.replace('\n', "↵");
+            println!(
+                "llm << raw ({} chars) {}",
+                response.len(),
+                char_boundary_truncate(&resp_preview, 500)
+            );
+        }
 
         let result = extract_chat_content(&response)
             .map(|text| strip_think_blocks(text.trim()))
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| "llm response did not contain completion text".to_owned());
 
-        if let Ok(ref text) = result {
-            let content_preview = text.replace('\n', "↵");
-            println!("llm << content: {content_preview}");
+        if output_limit.is_none() {
+            if let Ok(ref text) = result {
+                let content_preview = text.replace('\n', "↵");
+                println!("llm << content: {content_preview}");
+            }
         }
         result
     }
@@ -167,8 +194,12 @@ impl LlamaCppClient {
 }
 
 impl LlmClient for LlamaCppClient {
+    fn try_chat(&mut self, system: &str, messages: &[ChatMessage]) -> Result<String, String> {
+        self.complete_chat(system, messages, Some(8192))
+    }
+
     fn chat(&mut self, system: &str, messages: &[ChatMessage]) -> String {
-        self.complete_chat(system, messages).unwrap_or_else(|err| {
+        self.complete_chat(system, messages, None).unwrap_or_else(|err| {
             eprintln!("llm error: {err}");
             format!("llm request failed: {err}")
         })
@@ -253,52 +284,13 @@ fn strip_think_blocks(text: &str) -> String {
     out.trim().to_owned()
 }
 
-fn extract_json_string(text: &str, key: &str) -> Option<String> {
-    let marker = format!("\"{key}\"");
-    let key_pos = text.find(&marker)?;
-    let colon = text[key_pos + marker.len()..].find(':')? + key_pos + marker.len();
-    let mut chars = text[colon + 1..]
-        .char_indices()
-        .skip_while(|(_, ch)| ch.is_whitespace());
-    let (start_offset, quote) = chars.next()?;
-    if quote != '"' {
-        return None;
-    }
-    let start = colon + 1 + start_offset + 1;
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in text[start..].chars() {
-        if escaped {
-            out.push(match ch {
-                '"' => '"',
-                '\\' => '\\',
-                '/' => '/',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                other => other,
-            });
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
 fn extract_chat_content(text: &str) -> Option<String> {
-    if let Some(message_pos) = text.find("\"message\"") {
-        if let Some(content) = extract_json_string(&text[message_pos..], "content") {
-            if !content.trim().is_empty() {
-                return Some(content);
-            }
-        }
-    }
-    extract_json_string(text, "content").filter(|content| !content.trim().is_empty())
+    let response: serde_json::Value = serde_json::from_str(text).ok()?;
+    let content = response
+        .pointer("/choices/0/message/content")
+        .or_else(|| response.get("content"))?
+        .as_str()?;
+    (!content.trim().is_empty()).then(|| content.to_owned())
 }
 
 fn char_boundary_truncate(s: &str, max_bytes: usize) -> &str {
@@ -345,9 +337,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_completion_text() {
-        let text = r#"{"choices":[{"text":" minipaw-ok\n"}]}"#;
-        assert_eq!(extract_json_string(text, "text").unwrap(), " minipaw-ok\n");
+    fn decodes_escaped_completion_text() {
+        let text = r#"{"choices":[{"message":{"role":"assistant","content":"\u6b65\u9aa4\n"}}]}"#;
+        assert_eq!(extract_chat_content(text).unwrap(), "步骤\n");
     }
 
     #[test]

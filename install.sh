@@ -38,7 +38,7 @@ if [ ! -f "$INSTALL_DIR/minipaw.json" ]; then
         '    "primary": {' \
         '      "provider": "llamacpp",' \
         '      "url": "http://127.0.0.1:8080/v1",' \
-        '      "model": "local-model"' \
+        '      "model": "Qwen/Qwen3.8-27B"' \
         '    }' \
         '  }' \
         '}' > "$INSTALL_DIR/minipaw.json"

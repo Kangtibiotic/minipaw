@@ -6,6 +6,7 @@ pub mod cli;
 pub mod config;
 pub mod http;
 pub mod llm;
+mod long_task;
 pub mod memory;
 pub mod minicore;
 pub mod orchestration;

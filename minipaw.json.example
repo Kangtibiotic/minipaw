@@ -3,7 +3,7 @@
     "primary": {
       "provider": "llamacpp",
       "url": "http://localhost:8080/v1",
-      "model": "qwen9b"
+      "model": "Qwen/Qwen3.8-27B"
     },
     "advisor": {
       "provider": "deepseek",

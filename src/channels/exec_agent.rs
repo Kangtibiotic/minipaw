@@ -30,7 +30,7 @@ impl AgentHandler for ExecAgent {
     }
 }
 
-fn parse_exec_command(command: &str) -> PlanStepKind {
+pub(crate) fn parse_exec_command(command: &str) -> PlanStepKind {
     let trimmed = command.trim();
     if has_shell_metachar(trimmed) {
         return PlanStepKind::Exec {

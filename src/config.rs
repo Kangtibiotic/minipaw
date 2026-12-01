@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use crate::types::{AdvisorMode, AgentChoice, MessageClass};
 
+pub const DEFAULT_PRIMARY_MODEL: &str = "Qwen/Qwen3.8-27B";
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub workspace: PathBuf,
@@ -209,12 +211,11 @@ pub fn write_primary_config(
 ) -> std::io::Result<()> {
     let mut file_config = read_file_config(workspace);
     let thinking = file_config.primary_agent.as_ref().map(|c| c.thinking).unwrap_or(false);
-    let api_key = file_config.primary_agent.as_ref().and_then(|c| c.api_key.clone());
     file_config.primary_agent = Some(LlmConfig {
         provider: provider.to_owned(),
         url: url.to_owned(),
         model: model.to_owned(),
-        api_key: api_key.filter(|k| !k.is_empty()),
+        api_key: api_key.filter(|k| !k.is_empty()).map(str::to_owned),
         thinking,
     });
 
@@ -433,6 +434,9 @@ fn render_named_agent(name: &str, llm: &LlmConfig, indent: usize) -> String {
     if let Some(key) = llm.api_key.as_deref().filter(|k| !k.is_empty()) {
         lines.push(format!("\"api_key\": \"{}\"", json_escape(key)));
     }
+    if llm.thinking {
+        lines.push("\"thinking\": true".to_owned());
+    }
     let body = lines
         .into_iter()
         .map(|line| format!("{inner_pad}{line}"))
@@ -445,7 +449,7 @@ fn env_llm_config() -> Option<LlmConfig> {
     Some(LlmConfig {
         provider: env::var("MINIPAW_LLM_PROVIDER").ok()?,
         url: env::var("MINIPAW_LLM_URL").ok()?,
-        model: env::var("MINIPAW_LLM_MODEL").ok()?,
+        model: env::var("MINIPAW_LLM_MODEL").unwrap_or_else(|_| DEFAULT_PRIMARY_MODEL.to_owned()),
         api_key: env::var("MINIPAW_LLM_API_KEY").ok().filter(|k| !k.is_empty()),
         thinking: env::var("MINIPAW_LLM_THINKING").is_ok_and(|v| {
             matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES")

@@ -1,4 +1,5 @@
 /target/
+/memory/long-tasks/
 *.log
 *.tmp
 minipaw.json
