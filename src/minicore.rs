@@ -89,13 +89,14 @@ pub(crate) enum PrimaryStep {
 pub(crate) struct MiniHowLimits<'a> {
     pub(crate) tools: &'a ToolRunner,
     pub(crate) kind: crate::long_task::StepKind,
-    pub(crate) evidence_dir: &'a std::path::Path,
+    pub(crate) task_store: &'a crate::long_task::TaskStore,
     pub(crate) model_calls: usize,
     pub(crate) tool_calls: usize,
     pub(crate) deadline: u64,
     pub(crate) live: bool,
     pub(crate) context_limit_bytes: Option<usize>,
     pub(crate) prior_observations: &'a str,
+    pub(crate) checks: &'a [crate::long_task::checks::Check],
     pub(crate) journal: &'a mut crate::long_task::journal::Journal,
     pub(crate) submit: &'a mut dyn FnMut(&str) -> Result<(), String>,
 }
@@ -584,10 +585,21 @@ impl MiniCore {
             .0
     }
 
-    pub(crate) fn task_tools(&self, workdir: &std::path::Path) -> ToolRunner {
-        let mut policy = self.tools.policy().clone();
-        policy.workspace = workdir.to_owned();
-        ToolRunner::new(policy)
+    pub(crate) fn tool_sandbox_mode(&self) -> Option<crate::sandbox::SandboxMode> {
+        self.tools.sandbox_mode()
+    }
+
+    pub(crate) fn task_tools(
+        &self,
+        workdir: &std::path::Path,
+        sandbox: Option<(&std::path::Path, crate::sandbox::SandboxMode)>,
+        runtime_home: &std::path::Path,
+    ) -> std::io::Result<ToolRunner> {
+        let tools = self.tools.clone().with_workspace(workdir);
+        match sandbox {
+            Some((project, mode)) => tools.with_project_sandbox(project, runtime_home, mode),
+            None => Ok(tools),
+        }
     }
 
     pub(crate) fn run_primary_step(
@@ -629,7 +641,7 @@ impl MiniCore {
         match (kind, tools.is_read_only()) {
             (StepKind::How | StepKind::Why, false) => {
                 let mut system = self.minihow_system(tools, None);
-                system.push_str("\nFor this task, use only local EXEC commands. Work on the selected step and close it as soon as you have its result. Wait for tool feedback before submitting DONE. Follow the structured DONE format in the task instructions.");
+                system.push_str("\nFor this task, use only local EXEC commands. In the DONE rule above, requested steps are the actions needed for the selected node. Close that node as soon as its result is supported by tool observations. Follow the structured DONE format in the task instructions.");
                 system
             }
             (StepKind::How | StepKind::Why, true) => {
@@ -825,8 +837,11 @@ impl MiniCore {
                         combined.push_str("Tool budget for this round reached. Use the observations to submit your result.\n");
                         break;
                     }
+                    let preview = cmd.strip_prefix("check ").filter(|_| {
+                        limits.checks.iter().any(crate::long_task::checks::Check::reusable)
+                    });
                     let evidence = cmd.strip_prefix("evidence ");
-                    let step = if evidence.is_none() {
+                    let step = if evidence.is_none() && preview.is_none() {
                         // Skills may have side effects, so read-only steps run commands as written.
                         let resolved = (!limits.tools.is_read_only())
                             .then(|| self.resolve_skill_invocation(cmd))
@@ -845,30 +860,39 @@ impl MiniCore {
                         }
                         _ => None,
                     };
-                    let receipt = limits.journal.run(cmd, external, || {
+                    let receipt = if let Some(request) = preview {
                         if live {
                             crate::long_task::live_event("Tool · executing", cmd);
                         }
-                        let (ok, result) = if let Some(request) = evidence {
-                            match crate::long_task::evidence_excerpt(
-                                limits.evidence_dir,
-                                request,
-                                &execs,
-                            ) {
-                                Ok(output) => (true, output),
-                                Err(err) => (false, err.to_string()),
+                        crate::long_task::checks::preview(
+                            limits.checks, request, cmd, limits.tools, limits.journal, live,
+                        )?
+                    } else {
+                        limits.journal.run(cmd, external, || {
+                            if live {
+                                crate::long_task::live_event("Tool · executing", cmd);
                             }
-                        } else {
-                            let ToolResult { ok, output, .. } =
-                                limits.tools.run_step(step.as_ref().unwrap());
-                            (ok, output)
-                        };
-                        ExecRecord {
-                            cmd: cmd.to_owned(),
-                            ok,
-                            result,
-                        }
-                    })?;
+                            let (ok, result) = if let Some(request) = evidence {
+                                match crate::long_task::evidence_excerpt(
+                                    limits.task_store,
+                                    request,
+                                    &execs,
+                                ) {
+                                    Ok(output) => (true, output),
+                                    Err(err) => (false, err.to_string()),
+                                }
+                            } else {
+                                let ToolResult { ok, output, .. } =
+                                    limits.tools.run_step(step.as_ref().unwrap());
+                                (ok, output)
+                            };
+                            ExecRecord {
+                                cmd: cmd.to_owned(),
+                                ok,
+                                result,
+                            }
+                        })?
+                    };
                     (receipt.ok, receipt.result)
                 } else {
                     let result = self.dispatch_exec(cmd);

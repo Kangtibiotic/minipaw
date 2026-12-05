@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -14,12 +15,13 @@ use crate::adjustments::{
     apply_proposal, find_proposal, list_proposals, reject_proposal, ProposalEntry,
 };
 use crate::config::{
-    clear_advisor, default_workspace, pair_telegram_chat, read_file_config, unpair_telegram_chat,
+    clear_advisor, pair_telegram_chat, read_file_config, unpair_telegram_chat,
     write_advisor_agent, write_advisor_mode, write_advisor_route, write_primary_config,
     write_telegram_config, AgentConfig, DEFAULT_PRIMARY_MODEL,
 };
 use crate::llm::{LlamaCppClient, LlmClient, OfflineLlm};
 use crate::prompts::PromptStore;
+use crate::sandbox::SandboxMode;
 use crate::types::{AdvisorMode, AgentChoice, MessageClass};
 use crate::memory::{InMemoryStore, MemoryStore};
 use crate::minicore::{IncomingMessage, MiniCore, SessionReport};
@@ -28,29 +30,110 @@ use crate::skills::SkillRegistry;
 use crate::tools::{ToolPolicy, ToolRunner};
 
 pub fn run_from_env() -> io::Result<i32> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let workspace = env::var("MINIPAW_WORKSPACE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| default_workspace());
+    let mut args = env::args_os().skip(1).peekable();
+    let mut project_arg = None;
+    let mut sandbox = None;
+    loop {
+        match args.peek().and_then(|arg| arg.to_str()) {
+            Some("--project") if project_arg.is_none() => {
+                args.next();
+                let Some(path) = args.next().filter(|arg| {
+                    !arg.is_empty()
+                        && arg != "--project"
+                        && arg != "--sandbox"
+                        && arg != "--sandbox=strict"
+                }) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--project requires a directory",
+                    ));
+                };
+                project_arg = Some(path);
+            }
+            Some("--sandbox") if sandbox.is_none() => {
+                args.next();
+                sandbox = Some(SandboxMode::Tools);
+            }
+            Some("--sandbox=strict") if sandbox.is_none() => {
+                args.next();
+                sandbox = Some(SandboxMode::Strict);
+            }
+            Some("--project" | "--sandbox" | "--sandbox=strict") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate global option",
+                ));
+            }
+            _ => break,
+        }
+    }
+    let args: Vec<String> = args
+        .map(|arg| {
+            arg.into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "command arguments must be valid UTF-8",
+                )
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    let cwd = env::current_dir()?;
+    let project_dir = project_arg
+        .map(PathBuf::from)
+        .or_else(|| env_path("MINIPAW_PROJECT_DIR"))
+        .map_or(cwd.clone(), |path| cwd.join(path));
     if matches!(args.first().map(String::as_str), Some("uninstall")) {
-        return uninstall_from_env(&workspace, &args[1..]);
+        return uninstall_from_env(&cwd.join(install_home()?), &project_dir, &args[1..]);
+    }
+    let runtime_home = cwd.join(match env_path("MINIPAW_WORKSPACE") {
+        Some(legacy) => legacy,
+        None => install_home()?,
+    });
+    let project_dir = project_dir.canonicalize()?;
+    if !project_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "project path must be a directory",
+        ));
     }
 
     if let [task, long, command, rest @ ..] = args.as_slice() {
         if task == "task" && long == "long" && command == "trajectory" {
-            return crate::long_task::trajectory::run(&workspace, rest);
+            return crate::long_task::trajectory::run(&runtime_home, &project_dir, rest);
         }
     }
 
-    std::fs::create_dir_all(&workspace)?;
-    let config = AgentConfig::from_env(workspace);
-    let mut app = App::new(config);
+    std::fs::create_dir_all(&runtime_home)?;
+    let config = AgentConfig::from_env(runtime_home.canonicalize()?);
+    let mut app = App::new(config, project_dir, sandbox)?;
     app.run(&args)
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn install_home() -> io::Result<PathBuf> {
+    env_path("MINIPAW_HOME")
+        .or_else(|| {
+            env::home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".minipaw"))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "home directory unavailable; set MINIPAW_HOME",
+            )
+        })
 }
 
 struct App {
     core: MiniCore,
-    workspace: std::path::PathBuf,
+    runtime_home: PathBuf,
+    project_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +144,13 @@ enum UninstallMode {
 }
 
 impl App {
-    fn new(config: AgentConfig) -> Self {
-        let skills = SkillRegistry::load(&config.workspace.join("skills"));
+    fn new(
+        config: AgentConfig,
+        project_dir: PathBuf,
+        sandbox: Option<SandboxMode>,
+    ) -> io::Result<Self> {
+        let runtime_home = &config.workspace;
+        let skills = SkillRegistry::load(&runtime_home.join("skills"));
         if !skills.is_empty() {
             println!(
                 "skills loaded: {}",
@@ -85,7 +173,7 @@ impl App {
         }
 
         let policy = ToolPolicy {
-            workspace: config.workspace.clone(),
+            workspace: project_dir.clone(),
             max_file_bytes: config.max_file_bytes,
             max_output_bytes: config.max_tool_output_bytes,
             timeout: config.tool_timeout,
@@ -94,17 +182,16 @@ impl App {
             skill_exec,
         };
 
-        let tools = ToolRunner::new(policy.clone());
+        let mut tools = ToolRunner::new(policy);
+        if let Some(mode) = sandbox {
+            tools = tools.with_project_sandbox(&project_dir, runtime_home, mode)?;
+        }
+        let exec_agent = ExecAgent::with_runner(tools.clone());
         let memory = open_memory(&config);
         let llm = open_llm(&config);
-        let prompts = PromptStore::install(&config.workspace).unwrap_or_else(|err| {
+        let prompts = PromptStore::install(runtime_home).unwrap_or_else(|err| {
             eprintln!("prompt install failed, falling back to embedded defaults: {err}");
-            // Even on failure return a store rooted at workspace; render() falls
-            // back to compile-time defaults when the file is missing.
-            PromptStore::install(&config.workspace).unwrap_or_else(|_| {
-                PromptStore::install(std::path::Path::new("."))
-                    .expect("fallback prompt install must succeed")
-            })
+            PromptStore::new(runtime_home)
         });
 
         let mut core = MiniCore::new(memory, llm, tools, skills, prompts);
@@ -127,7 +214,7 @@ impl App {
         }
 
         // Register built-in agents.
-        core.register(Box::new(ExecAgent::new(policy)));
+        core.register(Box::new(exec_agent));
         if let Some(ref token) = config.telegram_token {
             core.register(Box::new(TelegramAgent::new(token.clone())));
         }
@@ -137,10 +224,11 @@ impl App {
             core.agents().collect::<Vec<_>>().join(", ")
         );
 
-        Self {
+        Ok(Self {
             core,
-            workspace: config.workspace.clone(),
-        }
+            runtime_home: config.workspace,
+            project_dir,
+        })
     }
 
     fn run(&mut self, args: &[String]) -> io::Result<i32> {
@@ -151,7 +239,6 @@ impl App {
             Some("config") => self.config(&args[1..]),
             Some("gateway") => self.gateway(&args[1..]),
             Some("onboarding") | Some("onboard") => self.onboarding(),
-            Some("uninstall") => uninstall_from_env(&self.workspace, &args[1..]),
             Some("telegram") => self.telegram(&args[1..]),
             Some("help") | Some("--help") | Some("-h") => {
                 println!("{}", help_text());
@@ -220,7 +307,12 @@ impl App {
 
     fn task(&mut self, args: &[String]) -> io::Result<i32> {
         match args.first().map(String::as_str) {
-            Some("long") => crate::long_task::run_cli(&mut self.core, &self.workspace, &args[1..]),
+            Some("long") => crate::long_task::run_cli(
+                &mut self.core,
+                &self.runtime_home,
+                &self.project_dir,
+                &args[1..],
+            ),
             Some("new") => {
                 let mut subclass: Option<String> = None;
                 let mut text_parts: Vec<String> = Vec::new();
@@ -335,7 +427,7 @@ impl App {
     }
 
     fn config_show(&self) -> io::Result<i32> {
-        let file_config = read_file_config(&self.workspace);
+        let file_config = read_file_config(&self.runtime_home);
         if let Some(llm) = &file_config.primary_agent {
             println!("provider={}", llm.provider);
             println!("url={}", llm.url);
@@ -399,7 +491,7 @@ impl App {
     fn config_advisor_proposals(&self, args: &[String]) -> io::Result<i32> {
         match args.first().map(String::as_str) {
             Some("list") | None => {
-                let proposals = list_proposals(&self.workspace);
+                let proposals = list_proposals(&self.runtime_home);
                 if proposals.is_empty() {
                     println!("no advisor proposals pending");
                     return Ok(0);
@@ -419,7 +511,7 @@ impl App {
                     eprintln!("usage: minipaw config advisor proposals show <id>");
                     return Ok(2);
                 };
-                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                let Some(proposal) = find_proposal(&self.runtime_home, id) else {
                     eprintln!("proposal not found: {id}");
                     return Ok(2);
                 };
@@ -441,18 +533,18 @@ impl App {
                     eprintln!("usage: minipaw config advisor proposals apply <id>");
                     return Ok(2);
                 };
-                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                let Some(proposal) = find_proposal(&self.runtime_home, id) else {
                     eprintln!("proposal not found: {id}");
                     return Ok(2);
                 };
-                let prompts = match PromptStore::install(&self.workspace) {
+                let prompts = match PromptStore::install(&self.runtime_home) {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!("prompt store unavailable: {err}");
                         return Ok(2);
                     }
                 };
-                match apply_proposal(&self.workspace, &prompts, &proposal) {
+                match apply_proposal(&self.runtime_home, &prompts, &proposal) {
                     Ok(outcome) => {
                         println!("applied {id}: {outcome}");
                         Ok(0)
@@ -468,7 +560,7 @@ impl App {
                     eprintln!("usage: minipaw config advisor proposals reject <id>");
                     return Ok(2);
                 };
-                let Some(proposal) = find_proposal(&self.workspace, id) else {
+                let Some(proposal) = find_proposal(&self.runtime_home, id) else {
                     eprintln!("proposal not found: {id}");
                     return Ok(2);
                 };
@@ -491,7 +583,7 @@ impl App {
     }
 
     fn config_advisor_set(&self, args: &[String]) -> io::Result<i32> {
-        let file_config = read_file_config(&self.workspace);
+        let file_config = read_file_config(&self.runtime_home);
         let current = file_config.advisor.as_ref().map(|a| &a.agent);
         let mut provider = current
             .map(|c| c.provider.clone())
@@ -555,7 +647,7 @@ impl App {
             api_key = None;
         }
 
-        write_advisor_agent(&self.workspace, &provider, &url, &model, api_key.as_deref())?;
+        write_advisor_agent(&self.runtime_home, &provider, &url, &model, api_key.as_deref())?;
         println!("advisor.provider={provider}");
         println!("advisor.url={url}");
         println!("advisor.model={model}");
@@ -566,7 +658,7 @@ impl App {
     }
 
     fn config_advisor_show(&self) -> io::Result<i32> {
-        let file_config = read_file_config(&self.workspace);
+        let file_config = read_file_config(&self.runtime_home);
         let Some(advisor) = file_config.advisor else {
             println!("advisor: not configured");
             return Ok(0);
@@ -602,7 +694,7 @@ impl App {
             eprintln!("unknown advisor mode: {raw} (expected training|trial|work)");
             return Ok(2);
         };
-        match write_advisor_mode(&self.workspace, mode) {
+        match write_advisor_mode(&self.runtime_home, mode) {
             Ok(()) => {
                 println!("advisor.mode={mode}");
                 Ok(0)
@@ -629,7 +721,7 @@ impl App {
             eprintln!("unknown agent choice: {choice_raw}");
             return Ok(2);
         };
-        match write_advisor_route(&self.workspace, class, choice) {
+        match write_advisor_route(&self.runtime_home, class, choice) {
             Ok(()) => {
                 println!("advisor.routing.{class}={choice}");
                 Ok(0)
@@ -642,13 +734,13 @@ impl App {
     }
 
     fn config_advisor_clear(&self) -> io::Result<i32> {
-        clear_advisor(&self.workspace)?;
+        clear_advisor(&self.runtime_home)?;
         println!("advisor cleared");
         Ok(0)
     }
 
     fn config_set(&self, args: &[String]) -> io::Result<i32> {
-        let file_config = read_file_config(&self.workspace);
+        let file_config = read_file_config(&self.runtime_home);
         let current = file_config.primary_agent.as_ref();
         let mut provider =
             current.map(|c| c.provider.clone()).unwrap_or_else(|| "llamacpp".to_owned());
@@ -718,7 +810,7 @@ impl App {
             api_key = None;
         }
 
-        write_primary_config(&self.workspace, &provider, &url, &model, api_key.as_deref())?;
+        write_primary_config(&self.runtime_home, &provider, &url, &model, api_key.as_deref())?;
         println!("provider={provider}");
         println!("url={url}");
         println!("model={model}");
@@ -774,8 +866,8 @@ impl App {
             }
         }
 
-        let config = AgentConfig::from_env(self.workspace.clone());
-        let config_path = self.workspace.join("minipaw.json");
+        let config = AgentConfig::from_env(self.runtime_home.clone());
+        let config_path = self.runtime_home.join("minipaw.json");
         let telegram_token = match config.telegram_token.clone() {
             Some(token) => match validate_telegram_token(&token) {
                 Ok(()) => Some(token),
@@ -801,7 +893,8 @@ impl App {
         };
 
         println!("minipaw gateway running");
-        println!("workspace={}", self.workspace.display());
+        println!("runtime_home={}", self.runtime_home.display());
+        println!("project_dir={}", self.project_dir.display());
         println!("config={}", config_path.display());
         println!(
             "model={}",
@@ -903,14 +996,15 @@ impl App {
             }
         }
 
-        let config = AgentConfig::from_env(self.workspace.clone());
+        let config = AgentConfig::from_env(self.runtime_home.clone());
         let channel = TelegramChannel::new(TelegramConfig {
             token: config.telegram_token.unwrap_or_default(),
             allowed_chats: config.telegram_allowed_chats,
         });
 
         println!("minipaw simulated gateway");
-        println!("workspace={}", self.workspace.display());
+        println!("runtime_home={}", self.runtime_home.display());
+        println!("project_dir={}", self.project_dir.display());
         println!("input: telegram <chat-id> <message>");
         println!("input: agent <session-key> <message>");
         println!("input: /quit");
@@ -1094,11 +1188,12 @@ impl App {
     }
 
     fn onboarding(&self) -> io::Result<i32> {
-        std::fs::create_dir_all(&self.workspace)?;
+        std::fs::create_dir_all(&self.runtime_home)?;
         println!("minipaw onboarding");
-        println!("workspace={}", self.workspace.display());
+        println!("runtime_home={}", self.runtime_home.display());
+        println!("project_dir={}", self.project_dir.display());
 
-        let config = read_file_config(&self.workspace);
+        let config = read_file_config(&self.runtime_home);
         let current = config.primary_agent.as_ref();
         let default_provider = current
             .map(|llm| llm.provider.as_str())
@@ -1125,7 +1220,7 @@ impl App {
         } else {
             current.and_then(|llm| llm.api_key.clone())
         };
-        write_primary_config(&self.workspace, &provider, &url, &model, api_key.as_deref())?;
+        write_primary_config(&self.runtime_home, &provider, &url, &model, api_key.as_deref())?;
         println!("model configured: provider={provider} model={model}");
 
         let channel = prompt_default("channel (none/telegram)", "none")?;
@@ -1134,7 +1229,7 @@ impl App {
                 println!("channel configured: local CLI only");
             }
             "telegram" => {
-                let previous = read_file_config(&self.workspace).telegram;
+                let previous = read_file_config(&self.runtime_home).telegram;
                 let token_default = previous
                     .as_ref()
                     .map(|telegram| telegram.token.as_str())
@@ -1149,7 +1244,7 @@ impl App {
                 if token.trim().is_empty() || parsed_chats.is_empty() {
                     eprintln!("telegram setup skipped: token and at least one numeric chat id are required");
                 } else {
-                    write_telegram_config(&self.workspace, token.trim(), &parsed_chats)?;
+                    write_telegram_config(&self.runtime_home, token.trim(), &parsed_chats)?;
                     println!(
                         "telegram configured: token={} chats={}",
                         mask_token(token.trim()),
@@ -1202,7 +1297,7 @@ impl App {
                     eprintln!("--chats must contain at least one numeric chat id");
                     return Ok(2);
                 }
-                write_telegram_config(&self.workspace, &token, &parsed_chats)?;
+                write_telegram_config(&self.runtime_home, &token, &parsed_chats)?;
                 println!(
                     "telegram configured: token={} chats={}",
                     mask_token(&token),
@@ -1211,7 +1306,7 @@ impl App {
                 Ok(0)
             }
             Some("show") => {
-                let config = read_file_config(&self.workspace);
+                let config = read_file_config(&self.runtime_home);
                 if let Some(telegram) = config.telegram {
                     println!("token={}", mask_token(&telegram.token));
                     println!("chats={}", join_chat_ids(&telegram.allowed_chats));
@@ -1227,7 +1322,7 @@ impl App {
                     eprintln!("telegram pair requires a numeric chat id");
                     return Ok(2);
                 };
-                match pair_telegram_chat(&self.workspace, chat_id) {
+                match pair_telegram_chat(&self.runtime_home, chat_id) {
                     Ok(true) => println!("telegram chat paired: {chat_id}"),
                     Ok(false) => println!("telegram chat already paired: {chat_id}"),
                     Err(err) => {
@@ -1244,7 +1339,7 @@ impl App {
                     eprintln!("telegram unpair requires a numeric chat id");
                     return Ok(2);
                 };
-                match unpair_telegram_chat(&self.workspace, chat_id) {
+                match unpair_telegram_chat(&self.runtime_home, chat_id) {
                     Ok(true) => println!("telegram chat unpaired: {chat_id}"),
                     Ok(false) => println!("telegram chat was not paired: {chat_id}"),
                     Err(err) => {
@@ -1274,7 +1369,7 @@ impl App {
     }
 
     fn telegram_run(&mut self) -> io::Result<i32> {
-        let config = AgentConfig::from_env(self.workspace.clone());
+        let config = AgentConfig::from_env(self.runtime_home.clone());
         let Some(token) = config.telegram_token else {
             eprintln!("telegram token is not configured");
             return Ok(2);
@@ -1463,7 +1558,7 @@ fn print_gateway_simulate_help() {
 fn print_gateway_run_help() {
     eprintln!(
         "usage: minipaw gateway run [--once] [--no-stdin] [--poll-timeout <secs>]\n\
-         Runs the foreground gateway using minipaw.json from the default workspace.\n\
+         Runs the foreground gateway using minipaw.json from the runtime home.\n\
          Inputs:\n\
          - Telegram long polling when telegram.bot_token is configured\n\
          - stdin events unless --no-stdin is set:\n\
@@ -1571,7 +1666,7 @@ fn parse_chat_ids(value: &str) -> std::collections::BTreeSet<i64> {
         .collect()
 }
 
-fn uninstall_from_env(workspace: &std::path::Path, args: &[String]) -> io::Result<i32> {
+fn uninstall_from_env(install_dir: &Path, project_dir: &Path, args: &[String]) -> io::Result<i32> {
     let mut mode = None;
     let mut assume_yes = false;
 
@@ -1601,10 +1696,25 @@ fn uninstall_from_env(workspace: &std::path::Path, args: &[String]) -> io::Resul
         None => prompt_uninstall_mode()?,
     };
 
-    let install_dir = workspace;
-    if install_dir.as_os_str().is_empty() || install_dir == std::path::Path::new("/") {
-        eprintln!("refusing to uninstall from unsafe path: {}", install_dir.display());
-        return Ok(2);
+    match install_dir.canonicalize() {
+        Ok(resolved) => {
+            let contains_home = env::home_dir()
+                .and_then(|home| home.canonicalize().ok())
+                .is_some_and(|home| home.starts_with(&resolved));
+            let contains_project = project_dir
+                .canonicalize()
+                .is_ok_and(|project| project.starts_with(&resolved));
+            if !resolved.is_dir()
+                || resolved.parent().is_none()
+                || contains_home
+                || contains_project
+            {
+                eprintln!("refusing to uninstall from unsafe path: {}", install_dir.display());
+                return Ok(2);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
 
     println!("minipaw uninstall");
@@ -1635,6 +1745,8 @@ fn uninstall_from_env(workspace: &std::path::Path, args: &[String]) -> io::Resul
             remove_file_if_exists(&install_dir.join("SOUL.md"))?;
             remove_file_if_exists(&install_dir.join("minipaw.json"))?;
             remove_dir_if_exists(&install_dir.join("skills"))?;
+            remove_dir_if_exists(&install_dir.join("prompts"))?;
+            remove_dir_if_exists(&install_dir.join("proposals"))?;
             remove_dir_if_exists(&install_dir.join("memory"))?;
             remove_dir_if_exists(&install_dir.join("workspace"))?;
             println!("removed minipaw binary, managed files, and user data");
@@ -1652,7 +1764,7 @@ fn print_uninstall_help() {
     eprintln!(
         "usage: minipaw uninstall [--keep-data | --remove-user-data | --purge] [--yes]\n\
          --keep-data            remove binary and shell profile block; keep ~/.minipaw data\n\
-         --remove-user-data     remove binary, config, memory, skills, and workspace\n\
+         --remove-user-data     remove binary, config, prompts, skills, and runtime data\n\
          --purge                remove the entire minipaw folder\n\
          --yes                  do not prompt for confirmation"
     );
@@ -1661,7 +1773,7 @@ fn print_uninstall_help() {
 fn prompt_uninstall_mode() -> io::Result<UninstallMode> {
     println!("Choose uninstall mode:");
     println!("1. keep data: remove binary and shell profile block only");
-    println!("2. remove user data: remove config, memory, skills, and workspace");
+    println!("2. remove user data: remove config, prompts, skills, and runtime data");
     println!("3. purge: remove the entire minipaw folder");
 
     loop {
@@ -1778,9 +1890,10 @@ fn mask_token(token: &str) -> String {
 fn open_memory(config: &AgentConfig) -> Box<dyn MemoryStore> {
     #[cfg(feature = "sqlite")]
     {
-        let path = std::env::var("MINIPAW_SQLITE_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| config.workspace.join("memory").join("minipaw.sqlite3"));
+        let path = config.workspace.join(
+            env_path("MINIPAW_SQLITE_PATH")
+                .unwrap_or_else(|| PathBuf::from("memory/minipaw.sqlite3")),
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

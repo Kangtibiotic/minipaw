@@ -19,6 +19,13 @@ pub struct PromptStore {
 }
 
 impl PromptStore {
+    /// Use on-disk templates where present and embedded defaults otherwise.
+    pub(crate) fn new(workspace: &Path) -> Self {
+        Self {
+            workspace: workspace.to_owned(),
+        }
+    }
+
     pub fn install(workspace: &Path) -> io::Result<Self> {
         let dir = workspace.join("prompts");
         fs::create_dir_all(&dir)?;
@@ -28,9 +35,7 @@ impl PromptStore {
                 fs::write(&path, default)?;
             }
         }
-        Ok(Self {
-            workspace: workspace.to_owned(),
-        })
+        Ok(Self::new(workspace))
     }
 
     pub fn workspace(&self) -> &Path {

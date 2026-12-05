@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::minicore::ExecRecord;
 
-use super::{invalid, write_json, Round, Task, TaskStore};
+use super::{checks::CheckReceipt, invalid, write_json, Round, Task, TaskStore};
 
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
@@ -36,6 +36,15 @@ pub(super) struct Attempt {
     pub(super) command: String,
     pub(super) external: Option<String>,
     pub(super) result: Option<ExecRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) check: Option<CheckAttempt>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct CheckAttempt {
+    pub(super) index: usize,
+    pub(super) preview: bool,
+    pub(super) inputs: Option<Vec<[u8; 32]>>,
 }
 
 pub(crate) struct Journal {
@@ -71,12 +80,11 @@ impl Journal {
         let suppressed = external
             .as_ref()
             .is_some_and(|key| self.recovered_commands.contains(key));
-        self.attempts.push(Attempt {
-            command: command.to_owned(),
-            external: if suppressed { None } else { external },
-            result: None,
-        });
-        write_json(&self.path, &self.attempts)?;
+        self.begin(
+            command,
+            if suppressed { None } else { external },
+            None,
+        )?;
         let result = if suppressed {
             ExecRecord {
                 cmd: command.to_owned(),
@@ -86,9 +94,37 @@ impl Journal {
         } else {
             execute()
         };
-        self.attempts.last_mut().unwrap().result = Some(result.clone());
-        write_json(&self.path, &self.attempts)?;
+        self.finish(&result)?;
         Ok(result)
+    }
+
+    pub(super) fn run_check(
+        &mut self,
+        command: &str,
+        index: usize,
+        preview: bool,
+        execute: impl FnOnce() -> CheckReceipt,
+    ) -> io::Result<CheckReceipt> {
+        self.begin(command, None, Some(CheckAttempt { index, preview, inputs: None }))?;
+        let receipt = execute();
+        self.attempts.last_mut().unwrap().check.as_mut().unwrap().inputs = receipt.inputs.clone();
+        self.finish(&receipt.result)?;
+        Ok(receipt)
+    }
+
+    fn begin(&mut self, command: &str, external: Option<String>, check: Option<CheckAttempt>) -> io::Result<()> {
+        self.attempts.push(Attempt {
+            command: command.to_owned(),
+            external,
+            result: None,
+            check,
+        });
+        write_json(&self.path, &self.attempts)
+    }
+
+    fn finish(&mut self, result: &ExecRecord) -> io::Result<()> {
+        self.attempts.last_mut().unwrap().result = Some(result.clone());
+        write_json(&self.path, &self.attempts)
     }
 }
 
@@ -115,6 +151,7 @@ impl TaskStore {
                         command: result.cmd.clone(),
                         external: None,
                         result: Some(result),
+                        check: None,
                     })
                     .collect();
                 Ok(Some(attempts))
@@ -143,7 +180,11 @@ impl TaskStore {
         };
         let Checkpoint { task: next, round } = serde_json::from_reader(file)?;
         if next.rounds == task.rounds {
-            if next.in_flight.is_some() || task.in_flight.as_deref() != Some(round.action.as_str())
+            if next.in_flight.is_some()
+                || task.in_flight.as_deref() != Some(round.action.as_str())
+                || next.project_dir != task.project_dir
+                || next.project_sandbox != task.project_sandbox
+                || next.workdir != task.workdir
             {
                 return Err(invalid("invalid round checkpoint"));
             }

@@ -456,12 +456,16 @@ fn parse_message_class(response: &str) -> Option<MessageClass> {
 
 pub fn help_text() -> String {
     [
-        "minipaw commands:",
+        "usage: minipaw [--sandbox] [--project <directory>] <command>",
+        "--sandbox                   restrict model tools to the project (Linux Landlock)",
+        "--sandbox=strict            allow filesystem access only under the project",
+        "project directory: --project, then MINIPAW_PROJECT_DIR, then current directory",
         "run                         start interactive agent (minicore)",
         "task new <text>             create and run a task via minicore",
         "telegram run                poll Telegram and answer paired chats via minicore",
         "task list                   list tasks",
         "task long start <id> <file> [--watch] [--live] submit a durable primary task",
+        "task long ask <id> <goal> [--watch] [--live] submit a goal without a spec file",
         "task long run <id> [--watch] [--live] advance or watch a durable task",
         "task long retry <id> [--watch] [--live] retry an interrupted round after review",
         "task long show <id>         inspect persistent task state",

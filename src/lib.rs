@@ -12,6 +12,7 @@ pub mod minicore;
 pub mod orchestration;
 pub mod planner;
 pub mod prompts;
+mod sandbox;
 pub mod skills;
 pub mod tools;
 pub mod types;

@@ -12,6 +12,10 @@ impl ExecAgent {
             runner: ToolRunner::new(policy),
         }
     }
+
+    pub(crate) fn with_runner(runner: ToolRunner) -> Self {
+        Self { runner }
+    }
 }
 
 impl AgentHandler for ExecAgent {

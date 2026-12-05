@@ -3,13 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${MINIPAW_HOME:-"$HOME/.minipaw"}"
+mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 MEMORY_DIR="$INSTALL_DIR/memory"
-USER_WORKSPACE_DIR="$INSTALL_DIR/workspace"
 BIN_PATH="$INSTALL_DIR/minipaw"
 BASHRC="$HOME/.bashrc"
 FEATURES="${MINIPAW_FEATURES-sqlite}"
 
-mkdir -p "$INSTALL_DIR" "$MEMORY_DIR" "$USER_WORKSPACE_DIR" "$INSTALL_DIR/skills"
+mkdir -p "$MEMORY_DIR" "$INSTALL_DIR/skills"
 
 cd "$ROOT_DIR"
 if [ -n "$FEATURES" ]; then
@@ -75,7 +76,8 @@ CREATE TABLE IF NOT EXISTS facts(
     updated_at INTEGER NOT NULL
 );'
 else
-    MINIPAW_HOME="$INSTALL_DIR" MINIPAW_WORKSPACE="$INSTALL_DIR" MINIPAW_SQLITE_PATH="$SQLITE_PATH" "$BIN_PATH" config check >/dev/null || true
+    env -u MINIPAW_WORKSPACE -u MINIPAW_PROJECT_DIR -u MINIPAW_SQLITE_PATH \
+        MINIPAW_HOME="$INSTALL_DIR" "$BIN_PATH" config check >/dev/null || true
     if [ ! -f "$SQLITE_PATH" ]; then
         : > "$SQLITE_PATH"
         echo "warning: sqlite3 command not found; created placeholder $SQLITE_PATH" >&2
@@ -87,9 +89,7 @@ touch "$BASHRC"
 if ! grep -Fq "# minipaw managed block" "$BASHRC"; then
     {
         printf '\n# minipaw managed block\n'
-        printf 'export MINIPAW_HOME="%s"\n' "$INSTALL_DIR"
-        printf 'export MINIPAW_WORKSPACE="$MINIPAW_HOME"\n'
-        printf 'export MINIPAW_SQLITE_PATH="$MINIPAW_HOME/memory/minipaw.sqlite3"\n'
+        printf 'export MINIPAW_HOME=%q\n' "$INSTALL_DIR"
         printf 'case ":$PATH:" in *":$MINIPAW_HOME:"*) ;; *) export PATH="$MINIPAW_HOME:$PATH" ;; esac\n'
         printf '# end minipaw managed block\n'
     } >> "$BASHRC"
@@ -109,10 +109,10 @@ fi
 echo "minipaw installed at $INSTALL_DIR"
 echo "binary: $BIN_PATH"
 echo "memory: $SQLITE_PATH"
-echo "workspace: $USER_WORKSPACE_DIR"
 
 if [ -t 0 ]; then
-    MINIPAW_HOME="$INSTALL_DIR" MINIPAW_WORKSPACE="$INSTALL_DIR" MINIPAW_SQLITE_PATH="$SQLITE_PATH" "$BIN_PATH" onboarding
+    env -u MINIPAW_WORKSPACE -u MINIPAW_PROJECT_DIR -u MINIPAW_SQLITE_PATH \
+        MINIPAW_HOME="$INSTALL_DIR" "$BIN_PATH" onboarding
 else
     echo "stdin is not interactive; run 'minipaw onboarding' to configure model and channel"
 fi

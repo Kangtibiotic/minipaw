@@ -3,11 +3,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sandbox::{ProjectSandbox, SandboxMode};
 use crate::types::{PlanStepKind, ToolResult};
 
 /// An operator-declared read-only invocation, matched against the executed argv.
@@ -47,6 +49,7 @@ impl ToolPolicy {
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
     policy: ToolPolicy,
+    sandbox: Option<Arc<ProjectSandbox>>,
     read_only: bool,
     read_only_commands: Vec<ReadOnlyCommand>,
 }
@@ -55,8 +58,44 @@ impl ToolRunner {
     pub fn new(policy: ToolPolicy) -> Self {
         Self {
             policy,
+            sandbox: None,
             read_only: false,
             read_only_commands: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_project_sandbox(
+        mut self,
+        project: &Path,
+        runtime_home: &Path,
+        mode: SandboxMode,
+    ) -> io::Result<Self> {
+        if self
+            .sandbox
+            .as_ref()
+            .is_none_or(|sandbox| sandbox.root() != project || sandbox.mode() != mode)
+        {
+            self.sandbox = Some(Arc::new(ProjectSandbox::new(project, runtime_home, mode)?));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn sandbox_mode(&self) -> Option<SandboxMode> {
+        self.sandbox.as_ref().map(|sandbox| sandbox.mode())
+    }
+
+    pub(crate) fn with_workspace(mut self, workspace: &Path) -> Self {
+        self.policy.workspace = workspace.to_owned();
+        self
+    }
+
+    pub(crate) fn project_io<T: Send>(
+        &self,
+        operation: impl FnOnce() -> io::Result<T> + Send,
+    ) -> io::Result<T> {
+        match &self.sandbox {
+            Some(sandbox) => sandbox.filesystem(operation),
+            None => operation(),
         }
     }
 
@@ -116,12 +155,11 @@ impl ToolRunner {
     }
 
     fn read_file(&self, requested: &str) -> ToolResult {
-        let result = self.resolve_path(requested).and_then(|path| {
-            if self.read_only && !path.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "read-only inspection requires a regular file",
-                ));
+        let result = self.project_io(|| {
+            let path = self.resolve_path(requested)?;
+            if self.read_only || self.sandbox.is_some() {
+                let file = open_regular(&path)?;
+                return read_bounded(file, self.policy.max_file_bytes);
             }
             read_limited(&path, self.policy.max_file_bytes)
         });
@@ -137,9 +175,10 @@ impl ToolRunner {
     }
 
     fn list_dir(&self, requested: &str) -> ToolResult {
-        let result = self
-            .resolve_path(requested)
-            .and_then(|path| list_dir(&path, self.policy.max_output_bytes));
+        let result = self.project_io(|| {
+            let path = self.resolve_path(requested)?;
+            list_dir(&path, self.policy.max_output_bytes)
+        });
         let output = match result {
             Ok(text) => text,
             Err(err) => format!("list failed: {err}"),
@@ -169,14 +208,21 @@ impl ToolRunner {
             };
         }
 
-        let mut child = match Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(&self.policy.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+        let child = if let Some(sandbox) = &self.sandbox {
+            sandbox
+                .configure_command(&mut command)
+                .and_then(|()| command.spawn())
+        } else {
+            command.spawn()
+        };
+        let mut child = match child {
             Ok(child) => child,
             Err(err) => {
                 return ToolResult {
@@ -249,6 +295,41 @@ fn read_limited(path: &Path, max_bytes: usize) -> io::Result<String> {
         return Ok(format!(
             "file is {} bytes; limit is {} bytes",
             data.len(),
+            max_bytes
+        ));
+    }
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject FIFOs after open without waiting on a writer.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded(file: fs::File, max_bytes: usize) -> io::Result<String> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let size = file.metadata()?.len();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Ok(format!(
+            "file is {} bytes; limit is {} bytes",
+            size.max(data.len() as u64),
             max_bytes
         ));
     }

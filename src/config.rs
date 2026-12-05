@@ -10,6 +10,7 @@ pub const DEFAULT_PRIMARY_MODEL: &str = "Qwen/Qwen3.8-27B";
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    /// Runtime directory for configuration and persistent state.
     pub workspace: PathBuf,
     pub history_limit: usize,
     pub max_file_bytes: usize,

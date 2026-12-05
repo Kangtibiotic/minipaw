@@ -15,7 +15,7 @@ minipaw config check
 minipaw task new "what is 2 + 2?"
 ```
 
-`install.sh` copies the release binary, seeds `SOUL.md`, `skills/`, a placeholder `minipaw.json`, the SQLite memory store, and the workspace under `~/.minipaw/`. Override with `MINIPAW_HOME=/path ./install.sh`.
+`install.sh` copies the release binary, seeds `SOUL.md`, `skills/`, a placeholder `minipaw.json`, and the SQLite memory store under `~/.minipaw/`. Override with `MINIPAW_HOME=/path ./install.sh`.
 
 ## Architecture
 
@@ -47,7 +47,7 @@ The classifier picks one of three intents and renders the matching system prompt
 | `miniwhy`  | reason / analyze / explain                                  | no (free-form answer) |
 | `miniwhat` | recall a static fact or definition                          | no |
 
-Prompts live in `<workspace>/prompts/{minihow,miniwhy,miniwhat,adjust-meta}.md`. The runtime auto-seeds defaults on first launch.
+Prompts live in `<runtime_home>/prompts/{minihow,miniwhy,miniwhat,adjust-meta}.md`. The runtime auto-seeds defaults on first launch.
 
 ### EXEC / DONE loop
 
@@ -55,7 +55,7 @@ A `minihow` turn drives a short loop: the model emits either `EXEC: <shell-ish c
 
 ### Skills
 
-`<workspace>/skills/*.md` are small markdown files with YAML frontmatter declaring a name, terms, and an optional `exec:` template. If user input fuzzy-matches a registered skill and the classifier picked `miniwhat`, the class is auto-upgraded to `minihow` so the EXEC loop can invoke the skill.
+`<runtime_home>/skills/*.md` are small markdown files with YAML frontmatter declaring a name, terms, and an optional `exec:` template. If user input fuzzy-matches a registered skill and the classifier picked `miniwhat`, the class is auto-upgraded to `minihow` so the EXEC loop can invoke the skill.
 
 ### Primary, advisor, modes
 
@@ -98,7 +98,7 @@ Use `task long trajectory <id>` to view the saved round timeline. Add `--round <
 
 Add `--live` to show each visible model reply, tool call, and observation during the run. Replies appear as each request completes.
 
-- `workdir` is relative to the runtime workspace and defaults to `.`. You can supply a verifier as `{"kind":"command","program":"python3","args":["check.py"]}`. It runs with the local tool policy and passes on exit code 0. Tool processes operate with the privileges of the system account.
+- `workdir` defaults to `.` and must resolve to an existing directory inside the project. You can supply a verifier as `{"kind":"command","program":"python3","args":["check.py"]}`. It runs with the local tool policy and passes on exit code 0. Tool processes operate with the privileges of the system account.
 - Steps can wait for declared events or a UTC trigger such as `{"kind":"time","unix_seconds":1796100000}`. `--watch` polls until a trigger is ready. A run without `--watch` exits on waiting and can resume via `task long run <id> --watch`.
 - The worker records each tool invocation before dispatch and saves its result on return. Inspect an interrupted round with `task long evidence <id> <round>` or `trajectory <id> --round <round>`. If the round checkpoint was written, `task long run <id>` restores it. Otherwise, confirm that the tool has stopped, reconcile its effects against the workspace or destination system, and use `task long retry <id> --reconciled "<observation>"`. The task suppresses the same external program and arguments attempted in the interrupted round when the invocation has not been declared read-only. Reconcile equivalent operations against the destination system or its idempotency keys. The interrupted round keeps its reserved charges.
 - Recovery reuses recorded acceptance results. If a check lacks a receipt, independently confirm its outcome and supply `--check-result pass|fail` alongside `--reconciled`. The worker runs the remaining checks.
@@ -106,12 +106,22 @@ Add `--live` to show each visible model reply, tool call, and observation during
 - A `why` step may use built-in `cat`/`ls` inside the task workspace, read archived evidence, or run an exact invocation listed in the task's `read_only_commands`. For example, `"read_only_commands": [{"program":"gripper","args":["status"]}]` also lets a reconciled `how` round refresh that query. List only reviewed invocations with no side effects. Matching uses the full program and argument list and still requires ordinary execution permission. Other commands with the same program retain recovery protection.
 - A plan node may explicitly set `"read_only": true`. This restricts its tool access even if it is labeled `how` and prevents escalation to writable access within that node. Without the explicit scope, `what` and `why` can still escalate after a blocked or invalid submission. Planning and read-only rounds from the current runtime can automatically replay after interruption. Interrupted `why` rounds from earlier versions without a read-only marker require reconciliation.
 - After three rounds on the same step with no accepted progress or fresh tool observations, Primary can revise pending steps within the remaining budget. Completed steps and steps with declared waits are retained.
-- Checkpoints and evidence live under `<workspace>/memory/long-tasks/<id>/`. Each round reconstructs context from the spec and saved progress. The spec defaults to `"context_mode": "compact"`. MiniHow compresses only when the next request's system prompt and message contents exceed `context_limit_bytes` (32,768 UTF-8 bytes by default). It summarizes older tool exchanges first and preserves the latest observation as far as the budget allows. Set the byte budget for your model's context window and output headroom. Use `"context_mode": "full"` to bypass this budget and retain the round's tool exchanges for comparison. Both modes can retrieve tool results with `EXEC: evidence <round> <tool-index> [byte-offset]`. Round `0` means the current round.
+- New checkpoints and evidence live under `<runtime_home>/memory/long-tasks/.projects/<project-key>/<id>/`, keyed by the canonical project path. Select the same project for `show`, `run`, and `trajectory`. Legacy tasks are still available under the original `memory/long-tasks/<id>/` layout and resume in their saved working directory. Each round reconstructs context from the spec and saved progress. The spec defaults to `"context_mode": "compact"`. MiniHow compresses only when the next request's system prompt and message contents exceed `context_limit_bytes` (32,768 UTF-8 bytes by default). It summarizes older tool exchanges first and preserves the latest observation as far as the budget allows. Set the byte budget for your model's context window and output headroom. Use `"context_mode": "full"` to bypass this budget and retain the round's tool exchanges for comparison. Both modes can retrieve tool results with `EXEC: evidence <round> <tool-index> [byte-offset]`. Round `0` means the current round.
 - The example shows the default budgets. The wall-clock budget includes waits. In-flight requests and tools have their own timeouts. Building requires Rust 1.89 or newer.
 
 ## Configuration
 
-The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE` or `MINIPAW_HOME`). It is **not** part of the source tree.
+The runtime home defaults to `~/.minipaw/` and holds configuration, prompts, user skills, Advisor proposals, memory, and task records. Set `MINIPAW_HOME` to choose a path. If the legacy `MINIPAW_WORKSPACE` variable is set, it continues to take precedence for the runtime home.
+
+Select the project directory with `--project <directory>` before the command, or set `MINIPAW_PROJECT_DIR`. Without either, minipaw uses the startup directory. Ordinary tools work in the selected project, and long tasks can use a project subdirectory as their `workdir`. Uninstall targets the installation directory specified by `MINIPAW_HOME` or the default `~/.minipaw/`.
+
+```sh
+minipaw --project ~/projects/game24 task long ask first-run \
+  "Build a Python 24-point game that generates solvable puzzles and provides solutions. Design, implement, and test it."
+minipaw --project ~/projects/game24 task long trajectory first-run
+```
+
+An existing project directory is ready to use. The path `<project>/.minipaw/` is reserved for future opt-in shared rules and skills. The user-level policy controls tool execution.
 
 `~/.minipaw/minipaw.json`:
 
@@ -135,13 +145,26 @@ The runtime workspace is `~/.minipaw/` (override with `MINIPAW_WORKSPACE` or `MI
 
 Supported providers are `llamacpp`, `openai`, and `deepseek`. To switch an existing installation whose endpoint serves the 27B model, run `minipaw config set --model Qwen/Qwen3.8-27B`.
 
+### Project sandbox
+
+```sh
+minipaw --sandbox --project ~/projects/game24 run
+minipaw --sandbox --project ~/projects/game24 task long start first-run task.json
+minipaw --sandbox=strict --project ~/projects/game24 run
+```
+
+On Linux with Landlock ABI 3 or newer, `--sandbox` limits built-in file reads and directory listings to the project. Commands and their descendants can read and write project files. They can also use system programs and libraries in `/usr/bin`, `/bin`, `/usr/lib`, `/usr/lib64`, `/lib`, and `/lib64`, read `/etc/ld.so.cache`, and use `/dev/null`. The command environment contains the system `PATH`, locale, and a project-local temporary directory. Use `--sandbox=strict` to grant filesystem access solely under the project. Executables and their dependencies need to work within that boundary.
+
+Place the minipaw runtime home outside the project. Long tasks retain their original sandbox mode on resume, including declared acceptance checks. For private acceptance, run the verifier separately after collecting the project artifact. Landlock enforcement here covers file opens, directory listing, and content writes. Network access and some filesystem metadata remain subject to the host's policies.
+
 ### Environment variables
 
 | Variable                  | Purpose                                                |
 |---------------------------|--------------------------------------------------------|
-| `MINIPAW_HOME`            | Install root (default `$HOME/.minipaw`)                |
-| `MINIPAW_WORKSPACE`       | Prompts/skills/state root (default = `MINIPAW_HOME`)   |
-| `MINIPAW_SQLITE_PATH`     | SQLite memory file                                     |
+| `MINIPAW_HOME`            | Runtime home (default `$HOME/.minipaw`)                |
+| `MINIPAW_WORKSPACE`       | Legacy runtime home override with precedence over `MINIPAW_HOME` |
+| `MINIPAW_PROJECT_DIR`     | Project directory, overridden by `--project`          |
+| `MINIPAW_SQLITE_PATH`     | SQLite file path, relative to the runtime home if relative                                     |
 | `MINIPAW_ALLOW_EXEC`      | Master switch for `exec.run`                           |
 | `MINIPAW_EXEC_ALLOWLIST`  | Comma list of permitted command names                  |
 | `MINIPAW_TELEGRAM_TOKEN`  | Bot token (overrides config)                           |

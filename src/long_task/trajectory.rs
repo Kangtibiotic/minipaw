@@ -7,7 +7,7 @@ use crate::memory::clipped;
 
 use super::{invalid, json_body, parse_plan, Round, Status, Submission, Task, TaskStore};
 
-pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
+pub(crate) fn run(runtime_home: &Path, project_dir: &Path, args: &[String]) -> io::Result<i32> {
     const USAGE: &str = "usage: minipaw task long trajectory <id> [--round <number>]";
     let (id, selected) = match args {
         [flag] if flag == "--help" || flag == "-h" => {
@@ -29,7 +29,7 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
         }
     };
 
-    let store = TaskStore::for_id(workspace, id)?;
+    let store = TaskStore::for_id(runtime_home, project_dir, id, false)?;
     let task = store.load()?;
     // The evidence file can appear just before the corresponding checkpoint commits.
     let committed = task
@@ -82,7 +82,7 @@ pub(crate) fn run(workspace: &Path, args: &[String]) -> io::Result<i32> {
                 "├─ {number:02}  {label:<12} {}  ·  model {} / tools {}",
                 preview(&action, 52),
                 round.model_calls,
-                round.tools.len()
+                round.tool_calls()
             )?;
             if selected.is_some() && round.model_calls > 0 && !round.output.is_empty() {
                 let heading = if matches!(label, "PLANNED" | "REPLANNED")
